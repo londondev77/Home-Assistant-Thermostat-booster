@@ -13,6 +13,8 @@ This integration has been designed around my own use case.  I'm happy to take su
 
 ## Changelog
 
+- **1.6.1**
+  - Bug fix to stop some elements flickering.
 - **1.6.0**
   - Boost duration is now a dropdown (30 mins up to 4 weeks) instead of a slider which only allowed up to 24 hours in 0.5 hour increments. A new hidden `select.<thermostat>_boost_duration` entity replaces `number.<thermostat>_boost_time_selector`, which is removed automatically from existing devices. **If you reference the old number entity in your own automations, scripts or dashboards, update them to use the new select entity.**
   - The popup and multi-thermostat card now use built-in tile cards for temperature/offset and duration, so **Slider Entity Row is no longer required**.
