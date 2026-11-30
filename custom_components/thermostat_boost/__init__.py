@@ -29,6 +29,7 @@ from .const import (
     EVENT_TIMER_FINISHED,
     SERVICE_FINISH_BOOST,
     SERVICE_START_BOOST,
+    UNIQUE_ID_TIME_SELECTOR,
 )
 from .entity_base import get_thermostat_name
 from .timer_manager import async_get_timer_registry
@@ -36,12 +37,15 @@ from .timer_manager import async_get_timer_registry
 THERMOSTAT_PLATFORMS: list[Platform] = [
     Platform.SWITCH,
     Platform.NUMBER,
+    Platform.SELECT,
     Platform.SENSOR,
     Platform.BINARY_SENSOR,
 ]
 
 AGGREGATE_PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
+    Platform.NUMBER,
+    Platform.SELECT,
 ]
 
 _AGGREGATE_DEVICE_IDENTIFIER = "call_for_heat_aggregate"
@@ -55,6 +59,7 @@ _PICKER_STORAGE_VERSION = 1
 _PICKER_STORAGE_KEY = f"{DOMAIN}.picker_selection"
 _PICKER_WS_GET = f"{DOMAIN}/picker/get_selection"
 _PICKER_WS_SET = f"{DOMAIN}/picker/set_selection"
+_PICKER_WS_ENSURE_KNOWN = f"{DOMAIN}/picker/ensure_known_devices"
 _PICKER_WS_REGISTERED = "picker_ws_registered"
 _PICKER_DEFAULT_SCOPE_ID = "default"
 
@@ -104,7 +109,85 @@ def _async_register_picker_ws(hass: HomeAssistant) -> None:
         return
     websocket_api.async_register_command(hass, _ws_get_picker_selection)
     websocket_api.async_register_command(hass, _ws_set_picker_selection)
+    websocket_api.async_register_command(hass, _ws_ensure_known_devices)
     domain_data[_PICKER_WS_REGISTERED] = True
+
+
+_KNOWN_DEVICES_STORAGE_VERSION = 1
+_KNOWN_DEVICES_STORAGE_KEY = f"{DOMAIN}.known_devices"
+
+
+def _get_known_devices_store(hass: HomeAssistant) -> Store:
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    store = domain_data.get("known_devices_store")
+    if store is None:
+        store = Store(hass, _KNOWN_DEVICES_STORAGE_VERSION, _KNOWN_DEVICES_STORAGE_KEY)
+        domain_data["known_devices_store"] = store
+    return store
+
+
+async def _async_ensure_known_devices_baseline(hass: HomeAssistant) -> set[str]:
+    """Return the frozen, one-time baseline of "already known" device ids.
+
+    Captured exactly once - the first time this version of the integration
+    runs - from every thermostat device configured AT THAT MOMENT. This is a
+    backend-driven snapshot (triggered by integration setup, not by any
+    dashboard card loading), so it can't race against a thermostat being
+    added around the same time a card happens to first call the matching
+    websocket command. A device id outside this frozen set is one added
+    after the baseline was captured, and multi-thermostat cards default such
+    a device to hidden until the user explicitly enables it via the card
+    editor (which then stores an explicit, permanent visibility entry in
+    that card's own config, independent of this baseline).
+    """
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    cached = domain_data.get("known_device_ids")
+    if cached is not None:
+        return cached
+
+    store = _get_known_devices_store(hass)
+    data = await store.async_load()
+    if isinstance(data, dict) and isinstance(data.get("device_ids"), list):
+        known = {
+            device_id for device_id in data["device_ids"] if isinstance(device_id, str)
+        }
+    else:
+        device_reg = dr.async_get(hass)
+        known = set()
+        for config_entry in hass.config_entries.async_entries(DOMAIN):
+            if (
+                config_entry.data.get(CONF_ENTRY_TYPE, ENTRY_TYPE_THERMOSTAT)
+                != ENTRY_TYPE_THERMOSTAT
+            ):
+                continue
+            for device_entry in dr.async_entries_for_config_entry(
+                device_reg, config_entry.entry_id
+            ):
+                known.add(device_entry.id)
+        await store.async_save({"device_ids": sorted(known)})
+
+    domain_data["known_device_ids"] = known
+    return known
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): _PICKER_WS_ENSURE_KNOWN,
+        vol.Optional("scope_id"): str,
+        vol.Optional("device_ids"): [str],
+    }
+)
+@websocket_api.async_response
+async def _ws_ensure_known_devices(hass: HomeAssistant, connection, msg) -> None:
+    """Return the global, one-time "known devices" baseline.
+
+    scope_id/device_ids are accepted for backward compatibility with older
+    card builds but no longer influence the result - see
+    _async_ensure_known_devices_baseline for why the baseline must be global
+    and backend-driven rather than per-card and card-triggered.
+    """
+    known = await _async_ensure_known_devices_baseline(hass)
+    connection.send_result(msg["id"], {"known_device_ids": sorted(known)})
 
 
 @websocket_api.websocket_command(
@@ -200,6 +283,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await JSModuleRegistration(hass).async_register()
     _async_register_picker_ws(hass)
     _cleanup_legacy_aggregate_entity_binding(hass)
+    await _async_ensure_known_devices_baseline(hass)
 
     if entry_type == ENTRY_TYPE_AGGREGATE:
         hass.data[DOMAIN][entry.entry_id] = {
@@ -235,11 +319,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         DATA_THERMOSTAT_NAME: thermostat_name,
     }
 
-    # Clean up legacy boost timer entity if it exists.
+    # Clean up legacy entities if they exist:
+    # - boost timer entity (pre-1.0)
+    # - Boost Time Selector number (replaced by the Boost Duration select in 1.6.0)
     entity_reg = er.async_get(hass)
-    legacy_unique_id = f"{entry.entry_id}_boost_timer"
+    legacy_unique_ids = {
+        f"{entry.entry_id}_boost_timer",
+        f"{entry.entry_id}_{UNIQUE_ID_TIME_SELECTOR}",
+    }
     for entity_entry in list(entity_reg.entities.values()):
-        if entity_entry.unique_id == legacy_unique_id:
+        if (
+            entity_entry.platform == DOMAIN
+            and entity_entry.unique_id in legacy_unique_ids
+        ):
             entity_reg.async_remove(entity_entry.entity_id)
 
     await hass.config_entries.async_forward_entry_setups(entry, THERMOSTAT_PLATFORMS)

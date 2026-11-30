@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Callable
 
@@ -16,9 +17,10 @@ from .const import (
     CONF_THERMOSTAT,
     DATA_THERMOSTAT_NAME,
     DOMAIN,
+    DURATION_OPTION_NONE,
     UNIQUE_ID_BOOST_ACTIVE,
+    UNIQUE_ID_BOOST_DURATION,
     UNIQUE_ID_SCHEDULE_OVERRIDE,
-    UNIQUE_ID_TIME_SELECTOR,
 )
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 from .scheduler_utils import (
@@ -43,18 +45,73 @@ _TEMP_SNAPSHOT_STORAGE_VERSION = 1
 _TEMP_SNAPSHOT_STORAGE_KEY = f"{DOMAIN}.temperature_snapshot"
 _LOGGER = logging.getLogger(__name__)
 
+_SNAPSHOT_STORE_KEY = "scheduler_snapshot_store"
+_SNAPSHOT_DATA_KEY = "scheduler_snapshot_data"
+_SNAPSHOT_LOAD_LOCK_KEY = "scheduler_snapshot_load_lock"
+_TEMP_SNAPSHOT_STORE_KEY = "temperature_snapshot_store"
+_TEMP_SNAPSHOT_DATA_KEY = "temperature_snapshot_data"
+_TEMP_SNAPSHOT_LOAD_LOCK_KEY = "temperature_snapshot_load_lock"
+
+
+def _get_or_create_lock(domain_data: dict, lock_key: str) -> asyncio.Lock:
+    """Return a cached asyncio.Lock, creating it once.
+
+    setdefault() here is a single synchronous dict operation with no await
+    in between the get and the set, so this itself cannot race even when
+    called concurrently from multiple gathered coroutines.
+    """
+    return domain_data.setdefault(lock_key, asyncio.Lock())
+
+
 async def _load_snapshot_store(
     hass: HomeAssistant,
 ) -> tuple[Store, dict[str, dict[str, str]]]:
-    store = Store(hass, _SNAPSHOT_STORAGE_VERSION, _SNAPSHOT_STORAGE_KEY)
-    data = await store.async_load() or {}
-    return store, data
+    """Return the cached scheduler-snapshot Store and its in-memory data.
+
+    The Store instance and its loaded data are kept in hass.data for as long
+    as Home Assistant runs, so a multi-thermostat boost doesn't re-read this
+    file from disk once per thermostat. async_save() still writes through to
+    disk every time data changes, keeping the two in sync.
+
+    A lock guards the create-and-load step. Without it, two thermostats
+    boosted together (via asyncio.gather) could both see no cached store,
+    with the first writing the Store into hass.data and then yielding
+    control (at the `await store.async_load()` point) before its data is
+    set - letting the second coroutine see a non-None store but a missing
+    data key, raising KeyError. The lock makes "create store, load it,
+    record the data" one atomic unit from every caller's point of view.
+    """
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    if _SNAPSHOT_DATA_KEY in domain_data:
+        return domain_data[_SNAPSHOT_STORE_KEY], domain_data[_SNAPSHOT_DATA_KEY]
+
+    lock = _get_or_create_lock(domain_data, _SNAPSHOT_LOAD_LOCK_KEY)
+    async with lock:
+        # Re-check: another caller may have finished loading while we were
+        # waiting for the lock.
+        if _SNAPSHOT_DATA_KEY not in domain_data:
+            store = Store(hass, _SNAPSHOT_STORAGE_VERSION, _SNAPSHOT_STORAGE_KEY)
+            domain_data[_SNAPSHOT_STORE_KEY] = store
+            domain_data[_SNAPSHOT_DATA_KEY] = await store.async_load() or {}
+    return domain_data[_SNAPSHOT_STORE_KEY], domain_data[_SNAPSHOT_DATA_KEY]
 
 
 async def _load_temperature_snapshot_store(hass: HomeAssistant) -> tuple[Store, dict[str, float]]:
-    store = Store(hass, _TEMP_SNAPSHOT_STORAGE_VERSION, _TEMP_SNAPSHOT_STORAGE_KEY)
-    data = await store.async_load() or {}
-    return store, data
+    """Return the cached target-temperature snapshot Store and its data.
+
+    See _load_snapshot_store() for why this is cached and lock-guarded.
+    """
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    if _TEMP_SNAPSHOT_DATA_KEY in domain_data:
+        return domain_data[_TEMP_SNAPSHOT_STORE_KEY], domain_data[_TEMP_SNAPSHOT_DATA_KEY]
+
+    lock = _get_or_create_lock(domain_data, _TEMP_SNAPSHOT_LOAD_LOCK_KEY)
+    async with lock:
+        if _TEMP_SNAPSHOT_DATA_KEY not in domain_data:
+            store = Store(hass, _TEMP_SNAPSHOT_STORAGE_VERSION, _TEMP_SNAPSHOT_STORAGE_KEY)
+            domain_data[_TEMP_SNAPSHOT_STORE_KEY] = store
+            domain_data[_TEMP_SNAPSHOT_DATA_KEY] = await store.async_load() or {}
+    return domain_data[_TEMP_SNAPSHOT_STORE_KEY], domain_data[_TEMP_SNAPSHOT_DATA_KEY]
 
 
 def _get_snapshot_restore_pending(hass: HomeAssistant) -> set[str]:
@@ -797,21 +854,22 @@ async def async_finish_boost_for_entry(
         await timer.async_cancel()
         _LOGGER.debug("Finish boost step complete for %s: timer cancelled", entry_id)
 
-        time_selector_entity_id = _get_entity_id(
-            hass, entry_id, UNIQUE_ID_TIME_SELECTOR
+        duration_entity_id = _get_entity_id(
+            hass, entry_id, UNIQUE_ID_BOOST_DURATION
         )
-        if time_selector_entity_id:
+        if duration_entity_id:
             await hass.services.async_call(
-                "number",
-                "set_value",
-                {"entity_id": time_selector_entity_id, "value": 0},
+                "select",
+                "select_option",
+                {"entity_id": duration_entity_id, "option": DURATION_OPTION_NONE},
                 blocking=True,
             )
             _LOGGER.debug(
-                "Finish boost step complete for %s: time selector reset to 0 "
+                "Finish boost step complete for %s: duration reset to %s "
                 "(entity_id=%s)",
                 entry_id,
-                time_selector_entity_id,
+                DURATION_OPTION_NONE,
+                duration_entity_id,
             )
 
         async_set_boost_active_state(hass, entry_id, False)

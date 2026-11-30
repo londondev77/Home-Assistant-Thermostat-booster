@@ -14,10 +14,11 @@ start_boost:
           multiple: true
     time:
       name: Time
-      description: Optional. Overrides Boost Time Selector when provided. Uses duration selector values (days/hours/minutes/seconds). Cannot be zero.
+      description: Optional. Overrides the Boost Duration dropdown when provided. Uses duration selector values (days/hours/minutes/seconds), or text in HH:MM:SS or D:HH:MM:SS format. Cannot be zero. The dropdown goes up to 4 weeks but longer durations can be set here.
       selector:
         duration:
           allow_negative: false
+          enable_day: true
     temperature:
       name: Target Temperature
       description: Optional. Overrides Boost Temperature slider when provided.
@@ -29,7 +30,7 @@ start_boost:
           step: 0.5
     temperature_delta:
       name: Temperature Offset
-      description: Optional. Adds this offset to each thermostat's current target temperature before starting boost.
+      description: Optional. Sets each thermostat to its current room temperature plus this offset (rounded to the thermostat's setpoint step). Uses the target temperature if no room temperature is reported.
       example: 2
       selector:
         number:

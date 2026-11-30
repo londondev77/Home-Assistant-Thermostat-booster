@@ -11,12 +11,14 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import (
+    CONF_ENTRY_TYPE,
     CONF_THERMOSTAT,
     DOMAIN,
+    ENTRY_TYPE_AGGREGATE,
     UNIQUE_ID_BOOST_TEMPERATURE,
-    UNIQUE_ID_TIME_SELECTOR,
+    UNIQUE_ID_MULTI_OFFSET,
 )
-from .entity_base import ThermostatBoostEntity
+from .entity_base import AGGREGATE_DEVICE_INFO, ThermostatBoostEntity
 
 
 def _default_boost_temperature(hass: HomeAssistant, entity_id: str) -> float | None:
@@ -92,13 +94,14 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up number entities for Thermostat Boost."""
+    if entry.data.get(CONF_ENTRY_TYPE) == ENTRY_TYPE_AGGREGATE:
+        async_add_entities([MultiBoostOffsetNumber(hass)])
+        return
+
     data = hass.data[DOMAIN][entry.entry_id]
     thermostat_entity_id = data[CONF_THERMOSTAT]
     async_add_entities(
-        [
-            BoostTemperatureNumber(hass, entry, data, thermostat_entity_id),
-            BoostTimeSelectorNumber(hass, entry, data),
-        ]
+        [BoostTemperatureNumber(hass, entry, data, thermostat_entity_id)]
     )
 
 
@@ -201,44 +204,38 @@ class BoostTemperatureNumber(ThermostatBoostEntity, NumberEntity, RestoreEntity)
         self.async_write_ha_state()
 
 
-class BoostTimeSelectorNumber(ThermostatBoostEntity, NumberEntity, RestoreEntity):
-    """Number for boost duration selection."""
+class MultiBoostOffsetNumber(NumberEntity):
+    """Temperature offset shared by all multi-thermostat boost cards.
 
-    _attr_icon = "mdi:timer-sand"
+    Not restored on restart: it starts at 0 so a half-configured boost is
+    never left waiting.
+    """
+
+    _attr_name = "Thermostat Boost All Temperature Offset"
+    _attr_unique_id = UNIQUE_ID_MULTI_OFFSET
+    _attr_icon = "mdi:thermometer"
+    _attr_has_entity_name = False
+    _attr_entity_registry_visible_default = False
     _attr_mode = NumberMode.SLIDER
-    _attr_native_min_value = 0.0
-    _attr_native_max_value = 24.0
     _attr_native_step = 0.5
-    _attr_native_unit_of_measurement = "hrs"
-    _attr_unit_of_measurement = "hrs"
+    _attr_device_info = AGGREGATE_DEVICE_INFO
 
-    def __init__(
-        self, hass: HomeAssistant, entry: ConfigEntry, data: dict
-    ) -> None:
-        super().__init__(
-            hass,
-            entry,
-            data,
-            entity_name="Boost Time Selector",
-            unique_id_suffix=UNIQUE_ID_TIME_SELECTOR,
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+        is_fahrenheit = (
+            hass.config.units.temperature_unit == UnitOfTemperature.FAHRENHEIT
         )
-        self._native_value: float | None = 0.0
-
-    async def async_added_to_hass(self) -> None:
-        """Restore state on startup."""
-        await super().async_added_to_hass()
-        if (state := await self.async_get_last_state()) is not None:
-            try:
-                self._native_value = float(state.state)
-            except (TypeError, ValueError):
-                pass
-
-    @property
-    def native_value(self) -> float | None:
-        """Return the current value."""
-        return self._native_value
+        limit = 10.0 if is_fahrenheit else 5.0
+        self._attr_native_min_value = -limit
+        self._attr_native_max_value = limit
+        self._attr_native_unit_of_measurement = (
+            UnitOfTemperature.FAHRENHEIT
+            if is_fahrenheit
+            else UnitOfTemperature.CELSIUS
+        )
+        self._attr_native_value = 0.0
 
     async def async_set_native_value(self, value: float) -> None:
-        """Set the value."""
-        self._native_value = float(value)
+        """Set the offset."""
+        self._attr_native_value = float(value)
         self.async_write_ha_state()

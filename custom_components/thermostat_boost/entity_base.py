@@ -9,6 +9,15 @@ from homeassistant.helpers.entity import Entity
 from .const import CONF_THERMOSTAT, DATA_THERMOSTAT_NAME, DOMAIN
 
 
+# Device info for the integration-wide "Thermostat Boost Call for Heat" device.
+AGGREGATE_DEVICE_INFO = {
+    "identifiers": {(DOMAIN, "call_for_heat_aggregate")},
+    "name": "Thermostat Boost Call for Heat",
+    "manufacturer": "Thermostat Boost",
+    "model": "Aggregate",
+}
+
+
 def get_thermostat_name(hass: HomeAssistant, entity_id: str) -> str:
     """Return a friendly name for the thermostat."""
     state = hass.states.get(entity_id)

@@ -1,6 +1,6 @@
 /* Thermostat Boost Lovelace Card */
 (() => {
-  const VERSION = "1.5.0";
+  const VERSION = "1.6.0";
   const DOMAIN = "thermostat_boost";
   const CARD_TYPE = "thermostat-boost-card";
   const ALL_CARD_TYPE = "thermostat-boost-all-card";
@@ -12,7 +12,7 @@
   const CARD_MODE_MULTI = "multi_thermostat";
   const CARD_MODE_CANCEL_ALL = "cancel_all";
   const BOOST_TEMP_SUFFIX = "_boost_temperature";
-  const BOOST_TIME_SUFFIX = "_boost_time_selector";
+  const BOOST_DURATION_SUFFIX = "_boost_duration";
   const BOOST_ACTIVE_SUFFIX = "_boost_active";
   const BOOST_FINISH_SUFFIX = "_boost_finish";
   const CALL_FOR_HEAT_ENABLED_SUFFIX = "_call_for_heat_enabled";
@@ -24,8 +24,6 @@
     "Disable Schedules cannot be changed when a boost is active";
   const DISABLED_TOGGLE_OPACITY = "0.2";
   const DISABLED_BUTTON_OPACITY = "0.45";
-  const MAIN_BOOST_DISABLED_TOOLTIP =
-    "Button disabled until a boost duration is selected";
   const ALL_BOOST_DISABLED_TOOLTIP =
     "Button disabled until a thermostat is selected and a boost temperature/time are set";
   const ALL_BOOST_CANCEL_DISABLED_TOOLTIP =
@@ -34,7 +32,35 @@
     "thermostat_boost_device_picker_selection";
   const PICKER_WS_GET = `${DOMAIN}/picker/get_selection`;
   const PICKER_WS_SET = `${DOMAIN}/picker/set_selection`;
+  const PICKER_WS_ENSURE_KNOWN = `${DOMAIN}/picker/ensure_known_devices`;
   const DEFAULT_PICKER_SCOPE_ID = "default";
+
+  // Returns the backend-recorded "known device ids" baseline for a card
+  // scope - devices the card has already shown before. A device id missing
+  // from this set is treated as new/unseen, so the card can default it to
+  // hidden rather than immediately showing it. On first call for a given
+  // scope the backend records whatever device ids are passed in as that
+  // scope's permanent baseline; later calls just return the stored baseline
+  // unchanged, regardless of what's passed in - so later-added devices stay
+  // unknown until the user explicitly enables them via the card editor.
+  const ensureKnownDeviceIds = async (hass, scopeId, deviceIds) => {
+    if (!hass?.callWS) return new Set(deviceIds);
+    try {
+      const result = await hass.callWS({
+        type: PICKER_WS_ENSURE_KNOWN,
+        scope_id: scopeId,
+        device_ids: deviceIds,
+      });
+      const known = Array.isArray(result?.known_device_ids)
+        ? result.known_device_ids
+        : deviceIds;
+      return new Set(known);
+    } catch (_err) {
+      // On failure, don't hide devices the user can already see - treat
+      // everything currently resolved as known/visible.
+      return new Set(deviceIds);
+    }
+  };
 
   const normalizePickerScopeId = (value) => {
     if (typeof value !== "string") {
@@ -77,6 +103,44 @@
     return null;
   };
 
+  // Boost duration dropdown options (label -> minutes). Must match const.py.
+  const DURATION_OPTION_NONE = "Select time";
+  const DURATION_OPTIONS = [
+    [DURATION_OPTION_NONE, 0],
+    ["30 mins", 30],
+    ["1 hour", 60],
+    ["2 hours", 120],
+    ["4 hours", 240],
+    ["8 hours", 480],
+    ["12 hours", 720],
+    ["1 day", 1440],
+    ["2 days", 2880],
+    ["5 days", 7200],
+    ["1 week", 10080],
+    ["2 weeks", 20160],
+    ["4 weeks", 40320],
+  ];
+  const DURATION_OPTION_LABELS = DURATION_OPTIONS.map(([label]) => label);
+  const durationOptionMinutes = (option) => {
+    const match = DURATION_OPTIONS.find(([label]) => label === option);
+    return match ? match[1] : 0;
+  };
+
+  // hh:mm:ss, or dd:hh:mm:ss when at least one day remains.
+  const formatRemaining = (totalSeconds) => {
+    let remaining = Math.max(0, Math.floor(totalSeconds));
+    const days = Math.floor(remaining / 86400);
+    remaining -= days * 86400;
+    const hours = Math.floor(remaining / 3600);
+    remaining -= hours * 3600;
+    const minutes = Math.floor(remaining / 60);
+    const seconds = remaining - minutes * 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    const parts = [pad(hours), pad(minutes), pad(seconds)];
+    if (days > 0) parts.unshift(pad(days));
+    return parts.join(":");
+  };
+
   const parseTimestamp = (value) => {
     if (!value || typeof value !== "string") return NaN;
     let iso = value.trim();
@@ -107,8 +171,6 @@
       this._modeCard = null;
       this._modeCardType = null;
       this._modeCardConfigKey = null;
-      this._mainStartButtonRefreshTimer = null;
-      this._mainStartButtonRefreshTimers = [];
       this._schedulerLockRefreshTimer = null;
       this._pendingScheduleOverrideLockUntil = 0;
       this._lastBoostActiveState = null;
@@ -217,16 +279,10 @@
       if (this._bubbleHeaderCard) this._bubbleHeaderCard.hass = hass;
       if (this._mainStack) this._mainStack.hass = hass;
       this._applySchedulerLockState();
-      this._queueMainStartButtonStateRefresh();
       this._ensureResolved();
     }
 
     disconnectedCallback() {
-      if (this._mainStartButtonRefreshTimer) {
-        clearTimeout(this._mainStartButtonRefreshTimer);
-        this._mainStartButtonRefreshTimer = null;
-      }
-      this._clearMainStartButtonRefreshTimers();
       if (this._schedulerLockRefreshTimer) {
         clearTimeout(this._schedulerLockRefreshTimer);
         this._schedulerLockRefreshTimer = null;
@@ -253,11 +309,6 @@
     }
 
     _clearOverviewRenderState() {
-      if (this._mainStartButtonRefreshTimer) {
-        clearTimeout(this._mainStartButtonRefreshTimer);
-        this._mainStartButtonRefreshTimer = null;
-      }
-      this._clearMainStartButtonRefreshTimers();
       if (this._schedulerLockRefreshTimer) {
         clearTimeout(this._schedulerLockRefreshTimer);
         this._schedulerLockRefreshTimer = null;
@@ -428,10 +479,11 @@
           deviceId,
           BOOST_TEMP_SUFFIX
         ),
-        boostTimeEntityId: findEntityId(
+        boostDurationEntityId: findEntityId(
           entityList,
           deviceId,
-          BOOST_TIME_SUFFIX
+          BOOST_DURATION_SUFFIX,
+          "select"
         ),
         boostActiveEntityId: findEntityId(
           entityList,
@@ -620,14 +672,16 @@
               }
               const now = new Date();
               let remainingSec = Math.max(0, Math.floor((endTime - now) / 1000));
+              const days = Math.floor(remainingSec / 86400);
+              remainingSec -= days * 86400;
               const hours = Math.floor(remainingSec / 3600);
               remainingSec -= hours * 3600;
               const minutes = Math.floor(remainingSec / 60);
               const seconds = remainingSec - minutes * 60;
-              const hh = String(hours).padStart(2, '0');
-              const mm = String(minutes).padStart(2, '0');
-              const ss = String(seconds).padStart(2, '0');
-              container.innerText = \`\${hh}:\${mm}:\${ss}\`;
+              const pad = (n) => String(n).padStart(2, '0');
+              const parts = [pad(hours), pad(minutes), pad(seconds)];
+              if (days > 0) parts.unshift(pad(days));
+              container.innerText = parts.join(':');
             };
 
             if (!card.timer) {
@@ -675,155 +729,127 @@
         heading: "Boost",
       });
 
+      // Cards sit directly in the pop-up (section-style layout): width comes
+      // from grid_options and show/hide from per-card visibility rules.
+      const boostOff = {
+        condition: "state",
+        entity: resolved.boostActiveEntityId,
+        state: "off",
+      };
+      const boostOn = {
+        condition: "state",
+        entity: resolved.boostActiveEntityId,
+        state: "on",
+      };
+
       if (resolved.boostTemperatureEntityId) {
         popupCards.push({
-          type: "conditional",
-          conditions: [
-            {
-              condition: "state",
-              entity: resolved.boostActiveEntityId,
-              state: "off",
-            },
-          ],
-          card: {
-            type: "vertical-stack",
-            cards: [
-              {
-                type: "custom:slider-entity-row",
-                entity: resolved.boostTemperatureEntityId,
-                name: "Boost Temperature",
-                full_row: true,
-                show_icon: true,
-                step: 0.5,
-                toggle: false,
-                hide_state: false,
-                icon: "mdi:thermometer",
-              },
-            ],
-          },
+          type: "tile",
+          entity: resolved.boostTemperatureEntityId,
+          name: "Temperature",
+          vertical: false,
+          tap_action: { action: "none" },
+          features: [{ type: "numeric-input", style: "slider" }],
+          features_position: "bottom",
+          grid_options: { columns: 6 },
+          visibility: [boostOff],
         });
       }
 
-      if (resolved.boostTimeEntityId) {
+      if (resolved.boostDurationEntityId) {
         popupCards.push({
-          type: "conditional",
-          conditions: [
-            {
-              condition: "state",
-              entity: resolved.boostActiveEntityId,
-              state: "off",
-            },
-          ],
-          card: {
-            type: "vertical-stack",
-            cards: [
-              {
-                type: "custom:slider-entity-row",
-                entity: resolved.boostTimeEntityId,
-                name: "Boost Duration",
-                full_row: true,
-                show_icon: true,
-                toggle: false,
-                hide_when_off: false,
-                hide_state: false,
-                icon: "mdi:av-timer",
-              },
-            ],
-          },
+          type: "tile",
+          entity: resolved.boostDurationEntityId,
+          name: "Duration",
+          hide_state: true,
+          vertical: false,
+          tap_action: { action: "none" },
+          features: [{ type: "select-options" }],
+          features_position: "bottom",
+          grid_options: { columns: 6 },
+          visibility: [boostOff],
         });
       }
 
       if (resolved.boostActiveEntityId && resolved.boostFinishEntityId) {
-        popupCards.push({
-          type: "conditional",
-          conditions: [
-            {
-              condition: "state",
-              entity: resolved.boostActiveEntityId,
-              state: "on",
-            },
-          ],
-          card: {
-            type: "horizontal-stack",
-            cards: [
-              {
-                type: "tile",
-                entity: resolved.boostFinishEntityId,
-                tap_action: {
-                  action: "call-service",
-                  service: `${DOMAIN}.finish_boost`,
-                  service_data: {
-                    device_id: resolved.deviceId,
-                  },
-                },
-                icon_tap_action: {
-                  action: "call-service",
-                  service: `${DOMAIN}.finish_boost`,
-                  service_data: {
-                    device_id: resolved.deviceId,
-                  },
-                },
-                color: "red",
-                name: "Cancel Boost",
-                hide_state: true,
-                icon: "mdi:rocket",
-              },
-              {
-                type: "custom:thermostat-boost-countdown",
-                entity: resolved.boostFinishEntityId,
-                name: "Boost Time",
-                icon: "mdi:timer",
-              },
-            ],
+        const finishAction = {
+          action: "perform-action",
+          perform_action: `${DOMAIN}.finish_boost`,
+          data: { device_id: resolved.deviceId },
+        };
+        popupCards.push(
+          {
+            type: "tile",
+            entity: resolved.boostFinishEntityId,
+            tap_action: finishAction,
+            icon_tap_action: finishAction,
+            color: "red",
+            name: "Cancel Boost",
+            hide_state: true,
+            icon: "mdi:rocket",
+            grid_options: { columns: 6 },
+            visibility: [boostOn],
           },
-        });
+          {
+            type: "custom:thermostat-boost-countdown",
+            entity: resolved.boostFinishEntityId,
+            name: "Boost Time",
+            icon: "mdi:timer",
+            grid_options: { columns: 6 },
+            visibility: [boostOn],
+          }
+        );
       }
 
-      if (resolved.boostTimeEntityId && resolved.boostFinishEntityId) {
-        popupCards.push({
-          type: "conditional",
-          conditions: [
-            {
-              condition: "state",
-              entity: resolved.boostActiveEntityId,
-              state: "off",
-            },
-          ],
-          card: {
-            type: "horizontal-stack",
-            cards: [
+      if (resolved.boostDurationEntityId && resolved.boostFinishEntityId) {
+        // Two Start Boost tiles: an active one shown once a duration is chosen,
+        // and a greyed-out one (no action) while the dropdown is "Select time".
+        const startAction = {
+          action: "perform-action",
+          perform_action: `${DOMAIN}.start_boost`,
+          data: { device_id: resolved.deviceId },
+        };
+        const startTileBase = {
+          type: "tile",
+          name: "Start Boost",
+          hide_state: true,
+          vertical: false,
+          icon: "mdi:rocket-launch",
+          entity: resolved.boostFinishEntityId,
+          hold_action: { action: "none" },
+          double_tap_action: { action: "none" },
+          grid_options: { columns: "full" },
+        };
+        popupCards.push(
+          {
+            ...startTileBase,
+            color: "green",
+            tap_action: startAction,
+            icon_tap_action: startAction,
+            visibility: [
+              boostOff,
               {
-                type: "tile",
-                color: "green",
-                name: "Start Boost",
-                hide_state: true,
-                vertical: false,
-                icon: "mdi:rocket-launch",
-                entity: resolved.boostFinishEntityId,
-                tap_action: {
-                  action: "call-service",
-                  service: `${DOMAIN}.start_boost`,
-                  service_data: {
-                    device_id: resolved.deviceId,
-                  },
-                },
-                icon_tap_action: {
-                  action: "call-service",
-                  service: `${DOMAIN}.start_boost`,
-                  service_data: {
-                    device_id: resolved.deviceId,
-                  },
-                },
-                hold_action: {
-                  action: "none",
-                },
-                double_tap_action: {
-                  action: "none",
-                },
+                condition: "state",
+                entity: resolved.boostDurationEntityId,
+                state_not: DURATION_OPTION_NONE,
               },
             ],
           },
-        });
+          {
+            ...startTileBase,
+            color: "disabled",
+            tap_action: { action: "none" },
+            icon_tap_action: { action: "none" },
+            visibility: [
+              boostOff,
+              {
+                condition: "state",
+                entity: resolved.boostDurationEntityId,
+                state: DURATION_OPTION_NONE,
+              },
+            ],
+          }
+        );
       }
 
       if (useSchedulerComponentCard && resolved.scheduleOverrideEntityId) {
@@ -845,6 +871,7 @@
               type: "toggle",
             },
           ],
+          grid_options: { columns: "full" },
         });
       }
 
@@ -858,11 +885,11 @@
             icon: "entity",
           },
           discover_existing: false,
-          grid_options: null,
           columns: 180,
           rows: "auto",
           title: false,
           default_editor: "scheme",
+          grid_options: { columns: "full" },
         });
       }
 
@@ -908,7 +935,7 @@
           heading_style: "title",
           heading: "Popup preview",
         });
-        cards.push(...popupCards);
+        cards.push(...this._buildPreviewPopupCards(popupCards));
       }
 
       this._mainStackConfig = {
@@ -916,6 +943,36 @@
         cards,
       };
       this._ensureMainStack();
+    }
+
+    // The editor preview has no Bubble pop-up, so its cards sit in a plain
+    // vertical-stack, which ignores grid_options. Pair up consecutive
+    // half-width cards with identical visibility into a 2-column grid so the
+    // preview matches the dashboard layout. The real pop-up is unaffected.
+    _buildPreviewPopupCards(popupCards) {
+      const isHalf = (card) => card?.grid_options?.columns === 6;
+      const sameVisibility = (a, b) =>
+        JSON.stringify(a?.visibility || []) === JSON.stringify(b?.visibility || []);
+      const result = [];
+      for (let i = 0; i < popupCards.length; i += 1) {
+        const card = popupCards[i];
+        const next = popupCards[i + 1];
+        if (isHalf(card) && isHalf(next) && sameVisibility(card, next)) {
+          const strip = ({ visibility, grid_options, ...rest }) => rest;
+          const grid = {
+            type: "grid",
+            columns: 2,
+            square: false,
+            cards: [strip(card), strip(next)],
+          };
+          if (card.visibility) grid.visibility = card.visibility;
+          result.push(grid);
+          i += 1;
+          continue;
+        }
+        result.push(card);
+      }
+      return result;
     }
 
     _isPopupOpen() {
@@ -951,111 +1008,6 @@
       this._root.append(stackCard);
       this._mainStack = stackCard;
       this._scheduleSchedulerLockRefresh();
-      this._queueMainStartButtonStateRefresh();
-    }
-
-    _queueMainStartButtonStateRefresh() {
-      if (this._mainStartButtonRefreshTimer) {
-        clearTimeout(this._mainStartButtonRefreshTimer);
-      }
-      this._clearMainStartButtonRefreshTimers();
-      this._mainStartButtonRefreshTimer = setTimeout(() => {
-        this._mainStartButtonRefreshTimer = null;
-        this._applyMainStartButtonDisabledState();
-      }, 0);
-      [100, 300, 800].forEach((delay) => {
-        const timer = setTimeout(() => {
-          this._mainStartButtonRefreshTimers = this._mainStartButtonRefreshTimers.filter(
-            (entry) => entry !== timer
-          );
-          this._applyMainStartButtonDisabledState();
-        }, delay);
-        this._mainStartButtonRefreshTimers.push(timer);
-      });
-    }
-
-
-    _applyMainStartButtonDisabledState() {
-      const resolved = this._resolved;
-      if (!resolved?.boostTimeEntityId || !this._hass) return;
-      const stateObj = this._hass.states[resolved.boostTimeEntityId];
-      const raw = stateObj?.state;
-      const value = raw === undefined || raw === null ? NaN : Number(raw);
-      const disabled = !Number.isFinite(value) || value <= 0;
-      const action = disabled
-        ? { action: "none" }
-        : {
-            action: "call-service",
-            service: `${DOMAIN}.start_boost`,
-            service_data: {
-              device_id: resolved.deviceId,
-            },
-          };
-      const tiles = this._queryDeepAllFrom(this._root, "hui-tile-card");
-      for (const tile of tiles) {
-        const tileName = tile?._config?.name || tile?.config?.name || "";
-        if (tileName !== "Start Boost") continue;
-        this._setTileAction(tile, action);
-        this._setTileDisabledVisual(tile, disabled, MAIN_BOOST_DISABLED_TOOLTIP);
-      }
-    }
-
-    _setTileDisabledVisual(tile, disabled, tooltip) {
-      const tileVisual = this._findTileVisualTarget(tile);
-      const card = tile.shadowRoot?.querySelector?.("ha-card");
-      const targets = [tile, tileVisual, card].filter(Boolean);
-      for (const target of targets) {
-        if (!target?.style) continue;
-        target.style.opacity = disabled ? DISABLED_BUTTON_OPACITY : "";
-        target.style.cursor = disabled ? "not-allowed" : "";
-      }
-      for (const target of targets) {
-        if (!target?.setAttribute || !target?.removeAttribute) continue;
-        if (disabled) {
-          target.setAttribute("title", tooltip);
-        } else {
-          target.removeAttribute("title");
-        }
-      }
-    }
-
-    _setTileAction(tile, startAction) {
-      const current = tile?._config || tile?.config;
-      if (!current) return;
-      const currentAction = current.tap_action?.action;
-      if (currentAction === startAction.action) return;
-      const nextConfig = {
-        ...current,
-        tap_action: startAction,
-        icon_tap_action: startAction,
-      };
-      if (typeof tile.setConfig === "function") {
-        tile.setConfig(nextConfig);
-        return;
-      }
-      tile._config = nextConfig;
-      tile.config = nextConfig;
-      if (typeof tile.requestUpdate === "function") {
-        tile.requestUpdate();
-      }
-    }
-
-    _clearMainStartButtonRefreshTimers() {
-      for (const timer of this._mainStartButtonRefreshTimers) {
-        clearTimeout(timer);
-      }
-      this._mainStartButtonRefreshTimers = [];
-    }
-
-    _findTileVisualTarget(tile) {
-      if (!tile?.shadowRoot?.querySelector) return tile;
-      return (
-        tile.shadowRoot.querySelector("ha-card") ||
-        tile.shadowRoot.querySelector(".container") ||
-        tile.shadowRoot.querySelector("#container") ||
-        tile.shadowRoot.querySelector(".content") ||
-        tile
-      );
     }
 
     _isScheduleOverrideOn() {
@@ -1567,16 +1519,7 @@
         this._value.textContent = "Inactive";
         return;
       }
-      const now = Date.now();
-      let remainingSec = Math.max(0, Math.floor((finish - now) / 1000));
-      const hours = Math.floor(remainingSec / 3600);
-      remainingSec -= hours * 3600;
-      const minutes = Math.floor(remainingSec / 60);
-      const seconds = remainingSec - minutes * 60;
-      const hh = String(hours).padStart(2, "0");
-      const mm = String(minutes).padStart(2, "0");
-      const ss = String(seconds).padStart(2, "0");
-      this._value.textContent = `${hh}:${mm}:${ss}`;
+      this._value.textContent = formatRemaining((finish - Date.now()) / 1000);
     }
   }
 
@@ -1593,8 +1536,8 @@
       this._loading = false;
       this._needsDeviceRefresh = true;
       this._error = "";
-      this._tempDelta = 0;
-      this._hours = 0;
+      this._offsetEntityId = null;
+      this._durationEntityId = null;
       this._startButtonRefreshTimer = null;
       this._startButtonRefreshTimers = [];
       this._selectedDeviceIds = [];
@@ -1649,9 +1592,33 @@
 
     set hass(hass) {
       this._hass = hass;
+      this._checkDeviceListStale(hass);
       if (this._stackCard) this._stackCard.hass = this._createProxyHass();
       this._queueStartButtonStateRefresh();
       this._ensureResolved();
+    }
+
+    // Safety net: a thermostat removed from (or added to) the integration
+    // changes its entities in hass.states immediately, well before any
+    // config change would normally trigger _ensureResolved() to refetch the
+    // device/entity registries. Spot that here (cheaply, from existing
+    // hass.states - no extra calls) and flag a refresh so the picker and
+    // Start/Cancel stay in sync without needing a full page reload.
+    _checkDeviceListStale(hass) {
+      if (!hass?.states || this._needsDeviceRefresh) return;
+      const removed = this._devices.some(
+        (device) => !(device.boostActiveEntityId in hass.states)
+      );
+      if (removed) {
+        this._needsDeviceRefresh = true;
+        return;
+      }
+      const activeCount = Object.keys(hass.states).filter((entityId) =>
+        entityId.endsWith(BOOST_ACTIVE_SUFFIX)
+      ).length;
+      if (activeCount !== this._devices.length) {
+        this._needsDeviceRefresh = true;
+      }
     }
 
     disconnectedCallback() {
@@ -1675,13 +1642,6 @@
       if (!window.loadCardHelpers) return null;
       this._helpers = await window.loadCardHelpers();
       return this._helpers;
-    }
-
-    _isVirtualEntity(entityId) {
-      return (
-        entityId === "number.thermostat_boost_all_temperature_offset" ||
-        entityId === "number.thermostat_boost_all_time_selector"
-      );
     }
 
     _toStateString(value) {
@@ -1755,6 +1715,29 @@
               numeric: true,
             })
           );
+        const scopeId = normalizePickerScopeId(this._config?.selection_scope_id);
+        this._knownDeviceIds = await ensureKnownDeviceIds(
+          this._hass,
+          scopeId,
+          this._devices.map((device) => device.deviceId).filter(Boolean)
+        );
+        // Shared offset/duration inputs live on the Call for Heat device.
+        const aggregateDevice = devices.find((device) =>
+          (device.identifiers || []).some(
+            (identifier) =>
+              identifier[0] === DOMAIN &&
+              identifier[1] === CALL_FOR_HEAT_AGGREGATE_ID
+          )
+        );
+        const aggregateEntities = aggregateDevice
+          ? entities.filter((entry) => entry.device_id === aggregateDevice.id)
+          : [];
+        this._offsetEntityId =
+          aggregateEntities.find((entry) => entry.entity_id.startsWith("number."))
+            ?.entity_id || null;
+        this._durationEntityId =
+          aggregateEntities.find((entry) => entry.entity_id.startsWith("select."))
+            ?.entity_id || null;
         this._error = "";
         this._needsDeviceRefresh = false;
       } catch (_err) {
@@ -1768,7 +1751,16 @@
 
     _getActiveDevices() {
       if (!this._hass) return [];
-      return this._getConfiguredVisibleDevices().filter(
+      // Deliberately NOT scoped to _getConfiguredVisibleDevices(): this
+      // drives Cancel-all, its countdown, and whether Cancel is enabled, all
+      // of which must see every real Thermostat Boost device - including
+      // one hidden from this particular card's display (e.g. a device not
+      // yet enabled in this card's picker). "Cancel boost on ALL
+      // thermostats" means ALL, not just the ones this card happens to
+      // show. Start, by contrast, correctly stays scoped to the
+      // configured/visible+selected subset, since that's a user choice of
+      // which thermostats to boost from this card.
+      return this._devices.filter(
         (device) => this._hass.states[device.boostActiveEntityId]?.state === "on"
       );
     }
@@ -1821,12 +1813,19 @@
           addFromSelection(deviceId, rawVisible);
         }
       }
+      // Devices with no explicit config entry default to visible only if
+      // the backend recorded them as "known" (already existing before this
+      // card's known-device baseline was captured). A device that is
+      // genuinely new - unknown to the baseline and absent from config -
+      // defaults to hidden until the user enables it in the card editor.
       for (const device of this._devices) {
         const deviceId = device?.deviceId;
         if (!deviceId || seen.has(deviceId)) continue;
         seen.add(deviceId);
         order.push(deviceId);
-        visibility[deviceId] = true;
+        visibility[deviceId] = this._knownDeviceIds
+          ? this._knownDeviceIds.has(deviceId)
+          : true;
       }
       return order
         .map((deviceId) => byId.get(deviceId))
@@ -1856,20 +1855,63 @@
     }
 
 
-    _hoursToDuration(hoursValue) {
-      const totalMinutes = Math.max(0, Math.round(Number(hoursValue) * 60));
+    _durationFromOption(option) {
+      const totalMinutes = durationOptionMinutes(option);
       return {
-        hours: Math.floor(totalMinutes / 60),
+        days: Math.floor(totalMinutes / 1440),
+        hours: Math.floor((totalMinutes % 1440) / 60),
         minutes: totalMinutes % 60,
       };
+    }
+
+    _getOffsetValue() {
+      const raw = Number(this._hass?.states?.[this._offsetEntityId]?.state);
+      return Number.isFinite(raw) ? raw : 0;
+    }
+
+    _getDurationOption() {
+      const state = this._hass?.states?.[this._durationEntityId]?.state;
+      return DURATION_OPTION_LABELS.includes(state) ? state : DURATION_OPTION_NONE;
+    }
+
+    async _resetMultiInputs() {
+      if (!this._hass) return;
+      try {
+        if (this._offsetEntityId) {
+          await this._hass.callService("number", "set_value", {
+            entity_id: this._offsetEntityId,
+            value: 0,
+          });
+        }
+        if (this._durationEntityId) {
+          await this._hass.callService("select", "select_option", {
+            entity_id: this._durationEntityId,
+            option: DURATION_OPTION_NONE,
+          });
+        }
+      } catch (_err) {
+        // Non-fatal: the boost has already started.
+      }
     }
 
     async _handleStart() {
       if (!this._hass) return;
       this._syncSelectedDeviceIdsFromPicker();
-      const duration = this._hoursToDuration(this._hours);
-      const totalMinutes = duration.hours * 60 + duration.minutes;
-      if (totalMinutes <= 0 || this._tempDelta === 0) return;
+      // Safety net: never send a device_id that no longer resolves to a
+      // configured, visible Thermostat Boost device (e.g. removed from the
+      // integration after this card last refreshed). One stale id must not
+      // block the boost for every other selected thermostat.
+      const validDeviceIds = new Set(
+        this._getConfiguredVisibleDevices().map((device) => device.deviceId)
+      );
+      this._selectedDeviceIds = (this._selectedDeviceIds || []).filter((id) =>
+        validDeviceIds.has(id)
+      );
+      const option = this._getDurationOption();
+      const tempDelta = this._getOffsetValue();
+      const duration = this._durationFromOption(option);
+      const totalMinutes = durationOptionMinutes(option);
+      if (totalMinutes <= 0 || tempDelta === 0) return;
 
       const visibleDevices = this._getConfiguredVisibleDevices();
       if (visibleDevices.length === 0) {
@@ -1889,11 +1931,10 @@
         await this._hass.callService(DOMAIN, "start_boost", {
           device_id: this._selectedDeviceIds,
           time: duration,
-          temperature_delta: this._tempDelta,
+          temperature_delta: tempDelta,
         });
-        // Reset sliders after a successful start.
-        this._tempDelta = 0;
-        this._hours = 0;
+        // Reset the shared offset and duration after a successful start.
+        await this._resetMultiInputs();
         if (this._stackCard) {
           this._stackCard.hass = this._createProxyHass();
           this._queueStartButtonStateRefresh();
@@ -1925,31 +1966,8 @@
     }
 
     _virtualStates() {
-      const tempConfig = this._temperatureDeltaConfig();
       const finishIso = this._getCountdownText();
       return {
-        "number.thermostat_boost_all_temperature_offset": {
-          entity_id: "number.thermostat_boost_all_temperature_offset",
-          state: this._toStateString(this._tempDelta),
-          attributes: {
-            friendly_name: "All Thermostats Temperature Offset",
-            min: tempConfig.min,
-            max: tempConfig.max,
-            step: 0.5,
-            unit_of_measurement: tempConfig.unit,
-          },
-        },
-        "number.thermostat_boost_all_time_selector": {
-          entity_id: "number.thermostat_boost_all_time_selector",
-          state: this._toStateString(this._hours),
-          attributes: {
-            friendly_name: "All Thermostats Boost Duration",
-            min: 0,
-            max: 24,
-            step: 0.5,
-            unit_of_measurement: "hrs",
-          },
-        },
         "sensor.thermostat_boost_all_finish": {
           entity_id: "sensor.thermostat_boost_all_finish",
           state: finishIso || "Inactive",
@@ -1971,27 +1989,6 @@
         ...this._hass,
         states,
         callService: async (domain, service, serviceData, target) => {
-          if (domain === "number" && service === "set_value") {
-            const entityId = serviceData?.entity_id;
-            if (this._isVirtualEntity(entityId)) {
-              const raw = Number(serviceData?.value);
-              if (!Number.isFinite(raw)) return;
-              const tempConfig = this._temperatureDeltaConfig();
-              if (entityId === "number.thermostat_boost_all_temperature_offset") {
-                this._tempDelta = Math.max(tempConfig.min, Math.min(tempConfig.max, raw));
-              } else if (entityId === "number.thermostat_boost_all_time_selector") {
-                this._hours = Math.max(0, Math.min(24, raw));
-              }
-              if (this._stackCard) {
-                this._stackCard.hass = this._createProxyHass();
-                this._queueStartButtonStateRefresh();
-              } else {
-                await this._renderStack();
-              }
-              return;
-            }
-          }
-
           if (
             domain === DOMAIN &&
             service === "start_boost" &&
@@ -2015,8 +2012,8 @@
 
     _buildStackConfig() {
       const disabled =
-        this._hours <= 0 ||
-        this._tempDelta === 0 ||
+        durationOptionMinutes(this._getDurationOption()) <= 0 ||
+        this._getOffsetValue() === 0 ||
         !this._selectedDeviceIds ||
         this._selectedDeviceIds.length === 0;
       const startAction = disabled
@@ -2046,54 +2043,58 @@
       };
       const cards = [
         devicePickerCard,
+        this._offsetEntityId && this._durationEntityId
+          ? {
+              // Offset | Duration side by side. This card renders inside its
+              // own vertical-stack, where grid_options has no effect, so a
+              // 2-column grid is used for this one row. Both are real entities
+              // on the Call for Heat device, shared by all multi cards.
+              type: "grid",
+              columns: 2,
+              square: false,
+              cards: [
+                {
+                  type: "tile",
+                  entity: this._offsetEntityId,
+                  name: "Offset",
+                  vertical: false,
+                  tap_action: { action: "none" },
+                  features: [{ type: "numeric-input", style: "slider" }],
+                  features_position: "bottom",
+                },
+                {
+                  type: "tile",
+                  entity: this._durationEntityId,
+                  name: "Duration",
+                  hide_state: true,
+                  vertical: false,
+                  tap_action: { action: "none" },
+                  features: [{ type: "select-options" }],
+                  features_position: "bottom",
+                },
+              ],
+            }
+          : {
+              type: "markdown",
+              content:
+                "Offset/duration entities not found on the *Thermostat Boost Call for Heat* device. Restart Home Assistant after updating the integration.",
+            },
         {
-          type: "vertical-stack",
-          cards: [
-            {
-              type: "custom:slider-entity-row",
-              entity: "number.thermostat_boost_all_temperature_offset",
-              name: "Boost Temperature Offset",
-              full_row: true,
-              show_icon: true,
-              step: 0.5,
-              toggle: false,
-              hide_state: false,
-              icon: "mdi:thermometer",
-            },
-            {
-              type: "custom:slider-entity-row",
-              entity: "number.thermostat_boost_all_time_selector",
-              name: "Boost Duration",
-              full_row: true,
-              show_icon: true,
-              toggle: false,
-              hide_when_off: false,
-              hide_state: false,
-              icon: "mdi:av-timer",
-            },
-          ],
-        },
-        {
-          type: "horizontal-stack",
-          cards: [
-            {
-              type: "tile",
-              color: "green",
-              name: "Start boost on selected thermostats",
-              hide_state: true,
-              vertical: false,
-              icon: "mdi:rocket-launch",
-              entity: "sensor.thermostat_boost_all_finish",
-              tap_action: startAction,
-              icon_tap_action: startAction,
-              hold_action: {
-                action: "none",
-              },
-              double_tap_action: {
-                action: "none",
-              },
-            },
-          ],
+          type: "tile",
+          color: "green",
+          name: "Start boost on selected thermostats",
+          hide_state: true,
+          vertical: false,
+          icon: "mdi:rocket-launch",
+          entity: "sensor.thermostat_boost_all_finish",
+          tap_action: startAction,
+          icon_tap_action: startAction,
+          hold_action: {
+            action: "none",
+          },
+          double_tap_action: {
+            action: "none",
+          },
         },
       ];
 
@@ -2187,8 +2188,8 @@
 
     _applyStartButtonDisabledState() {
       const disabled =
-        this._hours <= 0 ||
-        this._tempDelta === 0 ||
+        durationOptionMinutes(this._getDurationOption()) <= 0 ||
+        this._getOffsetValue() === 0 ||
         !this._selectedDeviceIds ||
         this._selectedDeviceIds.length === 0;
       const cancelDisabled = this._getActiveDevices().length === 0;
@@ -2368,19 +2369,14 @@
           };
       const cards = [
         {
-          type: "horizontal-stack",
-          cards: [
-            {
-              type: "tile",
-              entity: "sensor.thermostat_boost_all_finish",
-              tap_action: cancelAction,
-              icon_tap_action: cancelAction,
-              color: "red",
-              name: "Cancel boost on ALL thermostats",
-              hide_state: true,
-              icon: "mdi:rocket",
-            },
-          ],
+          type: "tile",
+          entity: "sensor.thermostat_boost_all_finish",
+          tap_action: cancelAction,
+          icon_tap_action: cancelAction,
+          color: "red",
+          name: "Cancel boost on ALL thermostats",
+          hide_state: true,
+          icon: "mdi:rocket",
         },
       ];
 
@@ -3181,7 +3177,7 @@
       }
     }
 
-    _normalizeMultiSelectionConfig(selection, devices, legacyOrder) {
+    _normalizeMultiSelectionConfig(selection, devices, legacyOrder, knownDeviceIds) {
       const ids = devices.map((device) => device?.deviceId).filter(Boolean);
       const valid = new Set(ids);
       const sourceObject =
@@ -3219,8 +3215,11 @@
           push(deviceId, rawVisible);
         }
       }
+      // Same rule as _getConfiguredVisibleDevices(): a device with no
+      // explicit config entry defaults to visible only if the backend's
+      // known-device baseline for this scope already includes it.
       for (const deviceId of ids) {
-        push(deviceId, undefined);
+        push(deviceId, knownDeviceIds ? knownDeviceIds.has(deviceId) : true);
       }
       return { order, map };
     }
@@ -3350,10 +3349,19 @@
           return;
         }
 
+        const scopeId = normalizePickerScopeId(this._config?.selection_scope_id);
+        const knownDeviceIds = await ensureKnownDeviceIds(
+          this._hass,
+          scopeId,
+          devices.map((device) => device.deviceId).filter(Boolean)
+        );
+        if (renderToken !== this._multiRenderToken) return;
+
         const normalizedSelection = this._normalizeMultiSelectionConfig(
           this._config?.multi_selection,
           devices,
-          this._config?.multi_order
+          this._config?.multi_order,
+          knownDeviceIds
         );
         const selection = normalizedSelection.map;
         const byId = new Map(

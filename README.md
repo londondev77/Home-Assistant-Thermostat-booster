@@ -9,10 +9,14 @@ Previously, I had developed a series of automations to achieve this which involv
 This integration has been designed around my own use case.  I'm happy to take suggestions on board but it's unlikely I'll implement them, no matter how good they sound as I don't have the time to maintain this. I'll try to fix any major bugs or if something stops working due to a new HA release but no promises.
 
 > [!CAUTION]
-> Because this was developed by ChatGPT Codex, I have no idea if the code is efficient or uses best practice. I've done a fair bit of testing but I may well have missed issues. I've also rearchitected the way it works a number of times and haven't had a chance to test so extensively. Use at own risk!
+> Because this was developed by ChatGPT Codex and subsequently by AWS Quick, I have no idea if the code is efficient or uses best practice. I've done a fair bit of testing but I may well have missed issues. I've also rearchitected the way it works a number of times and haven't had a chance to test so extensively. Use at own risk!
 
 ## Changelog
 
+- **1.6.0**
+  - Boost duration is now a dropdown (30 mins up to 4 weeks) instead of a slider which only allowed up to 24 hours in 0.5 hour increments. A new hidden `select.<thermostat>_boost_duration` entity replaces `number.<thermostat>_boost_time_selector`, which is removed automatically from existing devices. **If you reference the old number entity in your own automations, scripts or dashboards, update them to use the new select entity.**
+  - The popup and multi-thermostat card now use built-in tile cards for temperature/offset and duration, so **Slider Entity Row is no longer required**.
+  - Lots of bugs fixed and code refactored. Possible that new bugs have been introduced!
 - **1.5.0**
   - Updated popups to match the new Bubble Cards structure.
   - **NB:** Bubble Card `v3.2.0` or newer is required.
@@ -30,26 +34,20 @@ This integration has been designed around my own use case.  I'm happy to take su
 - **1.0.0**
   - Initial release.
 
-## Features
+## Features and benefits
 
 - Fast temporary heat boost (or reduction) without touching your normal schedule setup (if you have one).
 - Can boost one or multiple thermostats either using an absolute temperature or an offset (the included multiple thermostats card only uses an offset but absolute can still be done with the service).
 - Automatic return to scheduled control or previous target temperature when boost ends.
-- Functionality to set certain thermostats to Call for Heat. An aggregate binary sensor can be used in automations to fire the boiler if your setup allows this. I'm not actually using this but I have tested that the feature works as intended.
-- Resilience during Home Assistant restarts or short outages.
+- Functionality to set certain thermostats to Call for Heat. An aggregate binary sensor can be used in automations to fire the boiler if your setup allows this. I'm not actually using this, and although I've tested it a little, use at your risk.
+- Persists across Home Assistant restarts and works even if the boost expires when the server is offline.  This needs further testing as it was difficult to get working properly!
 - Script and automation friendly services (`start_boost`, `finish_boost`).
-- **New in 1.1.0** - the integration can recognise if the thermostat's built-in schedule has kicked in during a boost and revert back to the boost temperature.  See the Track On-Device Changes just below for more detail.
+- The integration can recognise if the thermostat's built-in schedule has kicked in during a boost and revert back to the boost temperature.  See the Track On-Device Changes just below for more detail.
+- Easy to set up.  Add the integration to HACS and then set up a new integration per thermostat. Finally add the associated card(s) to your dashboard (or just use the Services).  Everything else should be taken care of.  It should be quick and easy!
+- I've tried to take into account all the different scenarios where things can go wrong and ensure the integration doesn't fall over. I've also designed the UI to make sense (to me at least).
 
-## Benefits
-
-- **Easy to set up**.  Add the integration to HACS and then set up a new integration per thermostat. Finally add the associated card(s) to your dashboard (or just use the Services).  Everything else should be taken care of.  It should be quick and easy!
-- **Scalable**. Works with multiple thermostats.
-- **Resilient**. Persists across Home Assistant restarts and works even if the boost expires when the server is offline.  This needs further testing as it was difficult to get working properly!
-- **Thought through!** I've tried to take into account all the different scenarios where things can go wrong and ensure the integration doesn't fall over. I've also designed the UI to make sense (to me at least).
-- **Services/Actions available**. If you don't want to use the supplied dashboard card, you can still be able to boost thermostats with the provided Services.
 
 ## Track On-Device Changes
-
 Some thermostats (e.g. Nest) have their own internal schedules that can override a boost. The **Track On-Device Changes** toggle is intended for these cases. When enabled for a thermostat:
 
 - If the thermostat changes its target temperature during a boost (whether from its built-in schedule or a manual change on the device or vendor app), the boost temperature is re-applied so the boost remains in control.
@@ -74,20 +72,10 @@ Some thermostats (e.g. Nest) have their own internal schedules that can override
 ### Integration detail
 ![Integration detail](https://raw.githubusercontent.com/londondev77/Home-Assistant-Thermostat-booster/refs/heads/main/screenshots/integration-detail.png)
 
-
 ## Notes
-
- - The included dashboard card uses [Bubble Card](https://github.com/Clooos/Bubble-Card), [Scheduler Card](https://github.com/nielsfaber/scheduler-card) (and its associated [Scheduler Component](https://github.com/nielsfaber/scheduler-component)), and [Slider Entity Row](https://github.com/thomasloven/lovelace-slider-entity-row).  I have made the Scheduler card optional but you must have Bubble Card and Slider Entity Row installed to use the custom cards.
- - I haven't tested it but this should work for both Celsius and Fahrenheit.
+ - This has only been tested in Celsius.  It should work in Fahrenheit but hasn't been tested.
  - Certain logic e.g. not being able to change schedules during boosts is enforced using the included card to avoid confusion. I don't know how well the boost will handle it if changes are made outside of the card but I expect it will work.  
- - The included services should be hardened sufficiently so that even without using the included custom card and its logic from the above bullet, things should still work.
-
-
-
-### Integration icon
-
-> [!NOTE]
-> Starting from 2026.3, integration icons are now bundled with the integration. Home Assistant is no longer accepting icons the old way so if you're running an older build, this integration won't show a custom icon.
+ - The included services work independently of the dashboard card.
 
 ## Automatic Installation with HACS
 1. Add this repository to HACS using the following button
@@ -97,7 +85,6 @@ Some thermostats (e.g. Nest) have their own internal schedules that can override
 
 > [!NOTE]
 > The bundled Lovelace card is registered automatically after Home Assistant restarts, so no separate card resource step is needed.
-
 
 ## Manual Installation
 1. Copy the thermostat_boost directory to /config/custom_components
@@ -119,7 +106,6 @@ Repeat for each thermostat you want to control.
 > This Call for Heat device cannot be deleted manually while thermostats are still configured in Thermostat Boost. It is removed automatically when all Thermostat Boost thermostats are removed.
 
 ## Bundled Lovelace Card
-
 This repository includes `custom_components/thermostat_boost/frontend/thermostat-boost-card.js`, a bundled custom Lovelace card for:
 
 - Thermostat summary
@@ -129,13 +115,6 @@ This repository includes `custom_components/thermostat_boost/frontend/thermostat
 - Display/edit/disable schedules (this can be turned off if you don't use schedules)
 - Enforces some logic by disabling elements when they shouldn't be changed e.g. during a boost
 
-When you add the card to a dashboard, the editor first asks which card mode you want:
-
-- `Overview card`
-- `Multiple thermostats card`
-- `Cancel all button`
-
-The remaining options then change based on that choice.
 
 > [!NOTE]
 > - The Call for Heat toggle is not included on the dashboard card to save space, as it is expected to be changed infrequently. I also want to avoid accidental toggling.
@@ -148,13 +127,6 @@ The remaining options then change based on that choice.
 1. Choose the card mode first, then fill in the options that appear. If the card does not appear immediately after install, refresh the page once Home Assistant has restarted.
 1. Click save.
 
-### Card configuration option
-
-- `Include Scheduler card` (default: enabled):
-  - When enabled, the card shows the embedded Scheduler card and the `Disable Schedules` switch.
-  - When disabled, both the embedded Scheduler card and `Disable Schedules` switch are hidden.
-  - If the selected thermostat already has schedules assigned and this option is disabled, the editor shows a warning recommending that Scheduler card is included to avoid confusion.
-
 ### Card Modes
 The Thermostat Boost card supports three modes:
 
@@ -162,12 +134,19 @@ The Thermostat Boost card supports three modes:
 1. `Multiple thermostats card` - the multi-device boost card that applies an offset to the selected Thermostat Boost devices.
 1. `Cancel all button` - the standalone cancel-all control for active boosts.
 
-### Multiple Thermostats Card Setup
+### Overview card configuration option
+- `Include Scheduler card` (default: enabled):
+  - When enabled, the card shows the embedded Scheduler card and the `Disable Schedules` switch.
+  - When disabled, both the embedded Scheduler card and `Disable Schedules` switch are hidden.
+  - If the selected thermostat already has schedules assigned and this option is disabled, the editor shows a warning recommending that Scheduler card is included to avoid confusion.
 
+### Multiple Thermostats Card Setup
 1. Add the `Thermostat Boost` card and set `Card type` to `Multiple thermostats card`.
 1. In the editor list, use the toggle beside each thermostat to show/hide it on that card.
 1. Drag thermostats using the handle to set the order shown on that card.
 1. Save the card. 
+
+A thermostat added to the integration after this card already exists starts hidden on it. Switch it on in the editor list above if you want it included.
 
 `Card ID` behaviour:
 
@@ -177,10 +156,7 @@ The Thermostat Boost card supports three modes:
 - Intentionally shared saved states can be useful if you want the same card in two different places on your dashboard.
 - The editor only surfaces `Card ID` guidance when a duplicate saved `Card ID` is detected.
 
-
-
 ## Dependencies
-
 The full feature set depends on these Home Assistant add-ons/custom cards:
 
 | Dependency | Required for | Why it is needed | GitHub |
@@ -188,16 +164,15 @@ The full feature set depends on these Home Assistant add-ons/custom cards:
 | Bubble Card | Required if using the bundled Lovelace card | The custom card renders with `custom:bubble-card` (header + pop-up views) | https://github.com/Clooos/Bubble-Card |
 | Scheduler Component | Optional | Provides scheduler functionality to the thermostat.  | https://github.com/nielsfaber/scheduler-component |
 | Scheduler Card | Optional | Used to show/edit thermostat schedules created by the Scheduler Component | https://github.com/nielsfaber/scheduler-card |
-| Slider Entity Row | Required if using the bundled Lovelace card | Boost time/temperature controls use `custom:slider-entity-row`. I did try using the built-in tile card to do this but I didn't like the way the grabber disappeared when set to minimum - this felt confusing. | https://github.com/thomasloven/lovelace-slider-entity-row |
 
 > [!NOTE]
-> - If you do not use the bundled Lovelace card, Bubble Card / Scheduler Card / Slider Entity Row are not required for backend services to run.
+> - If you do not use the bundled Lovelace card, Bubble Card / Scheduler Card are not required for backend services to run.
 
 ## How to use
 ### Simple boost
 1. Click on the thermostat summary card
 1. Set the boost temperature and duration
-1. Click the `Start Boost` button (this will only be shown when duration is set to a value above 0).
+1. Click the `Start Boost` button (this is greyed out until a duration is selected).
 
 What happens in the background:
 1. The current target temperature of the thermostat is snapshotted.
@@ -214,13 +189,13 @@ What happens in the background:
 > If a single scheduler switch controls multiple thermostats, boosting one thermostat will still toggle that shared scheduler switch and can therefore affect the other thermostats on that schedule.
 
 ### Multiple thermostat boost
-
 1. Select one or more thermostats using the picker at the top of the card.
 1. Set the boost temperature offset and duration.
 1. Click `Start boost on selected thermostats`.
 
 Notes:
-- The card applies the same offset and duration to all selected thermostats.
+- The card applies the same offset and duration to all selected thermostats. The offset is added to each thermostat's current room temperature (rounded to its setpoint step), or its target temperature if it doesn't report a room temperature.
+- The offset and duration are shared by every multiple thermostats card (and every user). The thermostat selection is saved separately for each card.
 - Thermostats hidden in the card configuration are not shown in the picker and are not included in a multi-boost.
 - This card is for starting boosts only. Use the cancel-all mode to end active boosts.
 
@@ -230,10 +205,9 @@ This is the standalone cancel button mode of the Thermostat Boost card.
 1. Click `Cancel boost on ALL thermostats` to end any active boosts.
 
 ### Disable Schedules toggle (Long-Term Changes)
+Boosts can be set for a maximum of 4 weeks from the UI. If you require an override of the schedule for longer (e.g in the summer or when you're on holiday), use the Disable Schedules toggle.  This will switch schedules off for that thermostat.  You can then set the thermostat to a fixed temperature and use boosts where necessary.  When the boost expires, the thermostat will revert back to the fixed temperature.
 
-Boosts can be set for a maximum of 24 hours set by the UI. If you require an override of the schedule for longer (e.g in the summer or when you're on holiday), use the Disable Schedules toggle.  This will switch schedules off for that thermostat.  You can then set the thermostat to a fixed temperature and use boosts where necessary.  When the boost expires, the thermostat will revert back to the fixed temperature.
-
-You can probably set for longer than 24 hours using the Service but I haven't tried it. 
+Longer boosts can be set using the `start_boost` action's `time` field. 
 
 
 ## Technical information
@@ -293,9 +267,9 @@ custom_components.thermostat_boost: debug
 For each thermostat entry:
 
 - `sensor.<thermostat>_boost_finish`. Date/time the boost will end.
-- `switch.<thermostat>_boost_active`. A flag to show when a boost is active.
+- `binary_sensor.<thermostat>_boost_active`. A flag to show when a boost is active.
 - `number.<thermostat>_boost_temperature`. Boost temperature set in dashboard.
-- `number.<thermostat>_boost_time_selector`. Boost duration set in dashboard.
+- `select.<thermostat>_boost_duration`. Boost duration dropdown set in dashboard (resets to `Select time` when a boost ends). Replaces `number.<thermostat>_boost_time_selector` from 1.6.0.
 - `switch.<thermostat>_disable_schedules`. A toggle to show the thermostat's schedules have been disabled.
 - `switch.<thermostat>_call_for_heat_enabled`. Includes this thermostat in the aggregate call-for-heat signal.
 
@@ -305,6 +279,8 @@ Additional aggregate device and entity:
 
 - Device: `Thermostat Boost Call for Heat`. A separate device that is created automatically for the integration.
 - `binary_sensor.thermostat_boost_call_for_heat_active`. Turns on when at least one call-for-heat-enabled thermostat is actively heating. Use this to trigger your boiler to come on.
+- `number.thermostat_boost_all_temperature_offset`. Offset used by the multiple thermostats card (hidden). Shared by all multi-thermostat cards, resets to 0 after a boost starts and on restart.
+- `select.thermostat_boost_all_duration`. Duration used by the multiple thermostats card (hidden). Shared by all multi-thermostat cards, resets to `Select time` after a boost starts and on restart.
 
 (Exact entity IDs depend on your naming/entity registry.)
 
@@ -317,7 +293,7 @@ Starts a boost session.
 Inputs:
 
 - `device_id` (required). One device ID or a list of device IDs.
-- `time` (optional - see example below for format.  If not specified, Boost Duration slider is used.)
+- `time` (optional - see example below for format.  If not specified, the Boost Duration dropdown is used.  Can also be text in `HH:MM:SS` or `D:HH:MM:SS` format, e.g. `2:04:00:00`.)
 - `temperature` (optional. If not specified,  Boost Temperature slider is used.)
 
 Example:
