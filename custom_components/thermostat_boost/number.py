@@ -12,8 +12,6 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import (
     CONF_ENTRY_TYPE,
-    CONF_THERMOSTAT,
-    DOMAIN,
     ENTRY_TYPE_AGGREGATE,
     UNIQUE_ID_BOOST_TEMPERATURE,
     UNIQUE_ID_MULTI_OFFSET,
@@ -98,8 +96,8 @@ async def async_setup_entry(
         async_add_entities([MultiBoostOffsetNumber(hass)])
         return
 
-    data = hass.data[DOMAIN][entry.entry_id]
-    thermostat_entity_id = data[CONF_THERMOSTAT]
+    data = entry.runtime_data
+    thermostat_entity_id = data.thermostat_entity_id
     async_add_entities(
         [BoostTemperatureNumber(hass, entry, data, thermostat_entity_id)]
     )
@@ -108,7 +106,6 @@ async def async_setup_entry(
 class BoostTemperatureNumber(ThermostatBoostEntity, NumberEntity, RestoreEntity):
     """Number for boost temperature."""
 
-    _attr_icon = "mdi:thermometer-plus"
     _attr_mode = NumberMode.SLIDER
     _attr_native_min_value = 0.0
     _attr_native_max_value = 25.0
@@ -126,7 +123,7 @@ class BoostTemperatureNumber(ThermostatBoostEntity, NumberEntity, RestoreEntity)
             hass,
             entry,
             data,
-            entity_name="Boost Temperature",
+            translation_key="boost_temperature",
             unique_id_suffix=UNIQUE_ID_BOOST_TEMPERATURE,
         )
         self._thermostat_entity_id = thermostat_entity_id

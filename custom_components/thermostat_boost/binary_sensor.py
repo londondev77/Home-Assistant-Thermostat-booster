@@ -15,7 +15,6 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import (
     CONF_ENTRY_TYPE,
-    CONF_THERMOSTAT,
     DOMAIN,
     ENTRY_TYPE_AGGREGATE,
     UNIQUE_ID_BOOST_ACTIVE,
@@ -35,7 +34,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up binary sensor entities for Thermostat Boost."""
     if entry.data.get(CONF_ENTRY_TYPE) != ENTRY_TYPE_AGGREGATE:
-        data = hass.data[DOMAIN][entry.entry_id]
+        data = entry.runtime_data
         async_add_entities([BoostActiveBinarySensor(hass, entry, data)])
         return
 
@@ -64,7 +63,6 @@ def async_set_boost_active_state(
 class BoostActiveBinarySensor(ThermostatBoostEntity, BinarySensorEntity, RestoreEntity):
     """Binary sensor indicating whether a boost session is active."""
 
-    _attr_icon = "mdi:rocket-launch"
     _attr_entity_registry_visible_default = True
 
     def __init__(
@@ -74,7 +72,7 @@ class BoostActiveBinarySensor(ThermostatBoostEntity, BinarySensorEntity, Restore
             hass,
             entry,
             data,
-            entity_name="Boost Active",
+            translation_key="boost_active",
             unique_id_suffix=UNIQUE_ID_BOOST_ACTIVE,
         )
         self._is_on = False
@@ -151,7 +149,7 @@ class ThermostatBoostCallForHeatBinarySensor(BinarySensorEntity):
             ):
                 continue
 
-            climate_state = self.hass.states.get(entry_data[CONF_THERMOSTAT])
+            climate_state = self.hass.states.get(entry_data.thermostat_entity_id)
             hvac_action = climate_state.attributes.get("hvac_action") if climate_state else None
             if isinstance(hvac_action, str) and hvac_action.lower() == "heating":
                 return True
@@ -163,7 +161,7 @@ class ThermostatBoostCallForHeatBinarySensor(BinarySensorEntity):
         """Refresh tracked entities for state-change subscriptions."""
         next_ids: set[str] = set()
         for entry_id, entry_data in _iter_entry_data(self.hass):
-            next_ids.add(entry_data[CONF_THERMOSTAT])
+            next_ids.add(entry_data.thermostat_entity_id)
             if (switch_entity_id := _get_entity_id(
                 self.hass, entry_id, UNIQUE_ID_CALL_FOR_HEAT_ENABLED
             )) is not None:
@@ -191,9 +189,19 @@ class ThermostatBoostCallForHeatBinarySensor(BinarySensorEntity):
 
 @callback
 def _iter_entry_data(hass: HomeAssistant):
-    for key, value in hass.data.get(DOMAIN, {}).items():
-        if isinstance(value, dict) and CONF_THERMOSTAT in value:
-            yield key, value
+    """Yield (entry_id, ThermostatEntryData) for every configured thermostat.
+
+    Replaces the old hass.data[DOMAIN] dict iteration: iterates real config
+    entries and filters out the aggregate (Call for Heat) entry and any
+    thermostat entry whose runtime_data isn't set yet (shouldn't normally
+    happen, but is possible transiently during setup/reload).
+    """
+    for config_entry in hass.config_entries.async_entries(DOMAIN):
+        if config_entry.data.get(CONF_ENTRY_TYPE) == ENTRY_TYPE_AGGREGATE:
+            continue
+        if config_entry.runtime_data is None:
+            continue
+        yield config_entry.entry_id, config_entry.runtime_data
 
 
 @callback

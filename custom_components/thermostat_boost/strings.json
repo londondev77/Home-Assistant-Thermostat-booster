@@ -14,10 +14,55 @@
           "call_for_heat_enabled": "This setting can be changed by visiting the Device Info page in Devices & Services",
           "track_on_device_changes": "If enabled, thermostat changes made outside Home Assistant (device schedule, physical controls, or the vendor app) during a boost are overridden to keep the boost active. The most recent on-device change is saved and restored when the boost ends. Useful for devices with built-in schedules such as Nest."
         }
+      },
+      "reconfigure": {
+        "title": "Update settings",
+        "description": "Change the settings for this thermostat.",
+        "data": {
+          "call_for_heat_enabled": "Allow thermostat to Call for Heat",
+          "track_on_device_changes": "Track On-Device Changes"
+        },
+        "data_description": {
+          "call_for_heat_enabled": "Include this thermostat in the aggregate call-for-heat signal.",
+          "track_on_device_changes": "Re-apply the boost temperature if the thermostat changes it outside Home Assistant during a boost."
+        }
       }
     },
     "abort": {
       "no_thermostats": "No thermostats were found."
+    }
+  },
+  "entity": {
+    "switch": {
+      "disable_schedules": {
+        "name": "Disable Schedules"
+      },
+      "call_for_heat_enabled": {
+        "name": "Call for Heat enabled"
+      },
+      "track_on_device_changes": {
+        "name": "Track On-Device Changes"
+      }
+    },
+    "number": {
+      "boost_temperature": {
+        "name": "Boost Temperature"
+      }
+    },
+    "select": {
+      "boost_duration": {
+        "name": "Boost Duration"
+      }
+    },
+    "binary_sensor": {
+      "boost_active": {
+        "name": "Boost Active"
+      }
+    },
+    "sensor": {
+      "boost_finish": {
+        "name": "Boost Finish"
+      }
     }
   }
 }

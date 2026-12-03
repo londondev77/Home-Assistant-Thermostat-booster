@@ -10,7 +10,6 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import (
     CONF_ENTRY_TYPE,
-    DOMAIN,
     DURATION_OPTION_NONE,
     DURATION_OPTIONS,
     ENTRY_TYPE_AGGREGATE,
@@ -30,14 +29,13 @@ async def async_setup_entry(
         async_add_entities([MultiBoostDurationSelect()])
         return
 
-    data = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     async_add_entities([BoostDurationSelect(hass, entry, data)])
 
 
 class BoostDurationSelect(ThermostatBoostEntity, SelectEntity, RestoreEntity):
     """Dropdown for choosing the boost duration."""
 
-    _attr_icon = "mdi:av-timer"
     _attr_options = list(DURATION_OPTIONS)
 
     def __init__(
@@ -47,7 +45,7 @@ class BoostDurationSelect(ThermostatBoostEntity, SelectEntity, RestoreEntity):
             hass,
             entry,
             data,
-            entity_name="Boost Duration",
+            translation_key="boost_duration",
             unique_id_suffix=UNIQUE_ID_BOOST_DURATION,
         )
         self._attr_current_option = DURATION_OPTION_NONE

@@ -1,7 +1,7 @@
 {
   "domain": "thermostat_boost",
   "name": "Thermostat Boost",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "config_flow": true,
   "import_executor": true,
   "documentation": "https://github.com/londondev77/Home-Assistant-Thermostat-booster",
@@ -16,5 +16,5 @@
   "codeowners": [
     "@londondev77"
   ],
-  "iot_class": "local_polling"
+  "iot_class": "calculated"
 }

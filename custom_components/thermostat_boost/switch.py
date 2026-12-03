@@ -18,8 +18,6 @@ from .boost_actions import (
 from .const import (
     CONF_CALL_FOR_HEAT_ENABLED,
     CONF_TRACK_ON_DEVICE_CHANGES,
-    CONF_THERMOSTAT,
-    DOMAIN,
     UNIQUE_ID_CALL_FOR_HEAT_ENABLED,
     UNIQUE_ID_BOOST_ACTIVE,
     UNIQUE_ID_SCHEDULE_OVERRIDE,
@@ -34,7 +32,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up switch entities for Thermostat Boost."""
-    data = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     async_add_entities(
         [
             ScheduleOverrideSwitch(hass, entry, data),
@@ -47,8 +45,6 @@ async def async_setup_entry(
 class ScheduleOverrideSwitch(ThermostatBoostEntity, SwitchEntity, RestoreEntity):
     """Switch to suspend thermostat schedules until turned off."""
 
-    _attr_icon = "mdi:grid-off"
-
     def __init__(
         self, hass: HomeAssistant, entry: ConfigEntry, data: dict
     ) -> None:
@@ -56,7 +52,7 @@ class ScheduleOverrideSwitch(ThermostatBoostEntity, SwitchEntity, RestoreEntity)
             hass,
             entry,
             data,
-            entity_name="Disable Schedules",
+            translation_key="disable_schedules",
             unique_id_suffix=UNIQUE_ID_SCHEDULE_OVERRIDE,
         )
         self._is_on = False
@@ -82,7 +78,7 @@ class ScheduleOverrideSwitch(ThermostatBoostEntity, SwitchEntity, RestoreEntity)
             scheduler_switches = await async_create_scheduler_scene(
                 self.hass,
                 self._entry.entry_id,
-                self._data[CONF_THERMOSTAT],
+                self._data.thermostat_entity_id,
             )
             if scheduler_switches:
                 await self.hass.services.async_call(
@@ -111,8 +107,6 @@ class ScheduleOverrideSwitch(ThermostatBoostEntity, SwitchEntity, RestoreEntity)
 class CallForHeatEnabledSwitch(ThermostatBoostEntity, SwitchEntity, RestoreEntity):
     """Switch controlling inclusion in aggregate call-for-heat signal."""
 
-    _attr_icon = "mdi:broadcast"
-
     def __init__(
         self, hass: HomeAssistant, entry: ConfigEntry, data: dict
     ) -> None:
@@ -120,17 +114,19 @@ class CallForHeatEnabledSwitch(ThermostatBoostEntity, SwitchEntity, RestoreEntit
             hass,
             entry,
             data,
-            entity_name="Call for Heat enabled",
+            translation_key="call_for_heat_enabled",
             unique_id_suffix=UNIQUE_ID_CALL_FOR_HEAT_ENABLED,
         )
-        self._is_on = bool(data.get(CONF_CALL_FOR_HEAT_ENABLED, False))
+        self._is_on = data.call_for_heat_enabled
 
     async def async_added_to_hass(self) -> None:
         """Restore state on startup."""
         await super().async_added_to_hass()
         # New entries carry an explicit config default from config flow.
         # For legacy entries (before this field existed), fall back to RestoreEntity.
-        if CONF_CALL_FOR_HEAT_ENABLED in self._entry.data:
+        if CONF_CALL_FOR_HEAT_ENABLED in self._entry.options:
+            self._is_on = bool(self._entry.options.get(CONF_CALL_FOR_HEAT_ENABLED, False))
+        elif CONF_CALL_FOR_HEAT_ENABLED in self._entry.data:
             self._is_on = bool(self._entry.data.get(CONF_CALL_FOR_HEAT_ENABLED, False))
             return
         if (state := await self.async_get_last_state()) is not None:
@@ -155,24 +151,23 @@ class CallForHeatEnabledSwitch(ThermostatBoostEntity, SwitchEntity, RestoreEntit
 
     @callback
     def _async_persist_call_for_heat_setting(self) -> None:
-        """Persist current call-for-heat preference in config entry/runtime data."""
-        # Keep runtime data in sync for in-session consumers.
-        entry_data = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id)
-        if isinstance(entry_data, dict):
-            entry_data[CONF_CALL_FOR_HEAT_ENABLED] = self._is_on
+        """Persist current call-for-heat preference in runtime data/config entry."""
+        # self._data IS self._entry.runtime_data (same object, set once at
+        # entry setup) - mutating it directly keeps in-session consumers
+        # (e.g. the aggregate Call for Heat binary sensor) in sync.
+        self._data.call_for_heat_enabled = self._is_on
 
-        # Persist in config entry so restart behavior matches latest toggle state.
-        new_data = dict(self._entry.data)
-        if new_data.get(CONF_CALL_FOR_HEAT_ENABLED) == self._is_on:
+        # Persist in entry.options so restart behaviour matches the latest
+        # toggle state and the value is accessible via the reconfigure flow.
+        new_options = dict(self._entry.options)
+        if new_options.get(CONF_CALL_FOR_HEAT_ENABLED) == self._is_on:
             return
-        new_data[CONF_CALL_FOR_HEAT_ENABLED] = self._is_on
-        self.hass.config_entries.async_update_entry(self._entry, data=new_data)
+        new_options[CONF_CALL_FOR_HEAT_ENABLED] = self._is_on
+        self.hass.config_entries.async_update_entry(self._entry, options=new_options)
 
 
 class TrackOnDeviceChangesSwitch(ThermostatBoostEntity, SwitchEntity, RestoreEntity):
     """Switch controlling whether device-only changes are tracked during boost."""
-
-    _attr_icon = "mdi:thermostat-auto"
 
     def __init__(
         self, hass: HomeAssistant, entry: ConfigEntry, data: dict
@@ -181,15 +176,19 @@ class TrackOnDeviceChangesSwitch(ThermostatBoostEntity, SwitchEntity, RestoreEnt
             hass,
             entry,
             data,
-            entity_name="Track On-Device Changes",
+            translation_key="track_on_device_changes",
             unique_id_suffix=UNIQUE_ID_TRACK_ON_DEVICE_CHANGES,
         )
-        self._is_on = bool(data.get(CONF_TRACK_ON_DEVICE_CHANGES, False))
+        self._is_on = data.track_on_device_changes
 
     async def async_added_to_hass(self) -> None:
         """Restore state on startup."""
         await super().async_added_to_hass()
-        if CONF_TRACK_ON_DEVICE_CHANGES in self._entry.data:
+        if CONF_TRACK_ON_DEVICE_CHANGES in self._entry.options:
+            self._is_on = bool(
+                self._entry.options.get(CONF_TRACK_ON_DEVICE_CHANGES, False)
+            )
+        elif CONF_TRACK_ON_DEVICE_CHANGES in self._entry.data:
             self._is_on = bool(
                 self._entry.data.get(CONF_TRACK_ON_DEVICE_CHANGES, False)
             )
@@ -216,16 +215,14 @@ class TrackOnDeviceChangesSwitch(ThermostatBoostEntity, SwitchEntity, RestoreEnt
 
     @callback
     def _async_persist_setting(self) -> None:
-        """Persist current preference in config entry/runtime data."""
-        entry_data = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id)
-        if isinstance(entry_data, dict):
-            entry_data[CONF_TRACK_ON_DEVICE_CHANGES] = self._is_on
+        """Persist current preference in runtime data/config entry."""
+        self._data.track_on_device_changes = self._is_on
 
-        new_data = dict(self._entry.data)
-        if new_data.get(CONF_TRACK_ON_DEVICE_CHANGES) == self._is_on:
+        new_options = dict(self._entry.options)
+        if new_options.get(CONF_TRACK_ON_DEVICE_CHANGES) == self._is_on:
             return
-        new_data[CONF_TRACK_ON_DEVICE_CHANGES] = self._is_on
-        self.hass.config_entries.async_update_entry(self._entry, data=new_data)
+        new_options[CONF_TRACK_ON_DEVICE_CHANGES] = self._is_on
+        self.hass.config_entries.async_update_entry(self._entry, options=new_options)
 
 
 @callback

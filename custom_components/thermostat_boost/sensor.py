@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timedelta
 import logging
 from typing import Callable
-
-import voluptuous as vol
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
@@ -17,7 +14,7 @@ from homeassistant.const import (
     STATE_UNKNOWN,
     UnitOfTemperature,
 )
-from homeassistant.core import HomeAssistant, ServiceCall, Context, callback
+from homeassistant.core import HomeAssistant, Context, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -40,14 +37,10 @@ from .boost_actions import (
 from .binary_sensor import async_set_boost_active_state
 from .number import _dynamic_boost_temperature_bounds
 from .const import (
-    CONF_THERMOSTAT,
-    CONF_TRACK_ON_DEVICE_CHANGES,
-    DATA_THERMOSTAT_NAME,
     DOMAIN,
     DURATION_OPTION_NONE,
     DURATION_OPTIONS,
     SERVICE_START_BOOST,
-    SERVICE_FINISH_BOOST,
     UNIQUE_ID_BOOST_ACTIVE,
     UNIQUE_ID_BOOST_DURATION,
     UNIQUE_ID_BOOST_FINISH,
@@ -55,39 +48,15 @@ from .const import (
     UNIQUE_ID_CALL_FOR_HEAT_ENABLED,
     UNIQUE_ID_SCHEDULE_OVERRIDE,
 )
-from .entity_base import ThermostatBoostEntity
+from .entity_base import (
+    ThermostatBoostEntity,
+    ThermostatEntryData,
+    get_thermostat_entry_data,
+)
 from .scheduler_utils import get_scheduler_switches_for_thermostat
 from .timer_manager import async_get_timer_registry
 
 _LOGGER = logging.getLogger(__name__)
-_SERVICE_SETUP_LOCK_KEY = "service_setup_lock"
-
-_START_BOOST_SERVICE_SCHEMA = vol.Schema(
-    {
-        vol.Required("device_id"): vol.Any(str, [str]),
-        vol.Optional("time"): vol.Any(
-            None,
-            str,
-            {
-                vol.Optional("days", default=0): vol.Coerce(int),
-                vol.Optional("hours", default=0): vol.Coerce(int),
-                vol.Optional("minutes", default=0): vol.Coerce(int),
-                vol.Optional("seconds", default=0): vol.Coerce(int),
-                vol.Optional("milliseconds", default=0): vol.Coerce(int),
-            },
-        ),
-        vol.Optional("temperature"): vol.Coerce(float),
-        vol.Optional("temperature_delta"): vol.Coerce(float),
-    },
-    extra=vol.ALLOW_EXTRA,
-)
-
-_FINISH_BOOST_SERVICE_SCHEMA = vol.Schema(
-    {
-        vol.Required("device_id"): vol.Any(str, [str]),
-    },
-    extra=vol.ALLOW_EXTRA,
-)
 
 
 async def async_setup_entry(
@@ -96,114 +65,14 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up sensor entities for Thermostat Boost."""
-    data = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     async_add_entities([BoostFinishSensor(hass, entry, data)])
 
-    async with _get_service_setup_lock(hass):
-        if not hass.services.has_service(DOMAIN, SERVICE_FINISH_BOOST):
-            async def _async_handle_finish_boost(call: ServiceCall) -> None:
-                entry_ids: set[str] = set()
-                for device_id in _normalize_to_list(call.data.get("device_id")):
-                    entry_id = _entry_id_from_device_id(hass, device_id)
-                    if entry_id is None:
-                        raise HomeAssistantError(
-                            f"Unable to resolve thermostat_boost entry from device_id: {device_id}"
-                        )
-                    entry_ids.add(entry_id)
-
-                if not entry_ids:
-                    raise HomeAssistantError("finish_boost requires device_id.")
-
-                # Finish every selected thermostat concurrently rather than one
-                # after another - each one is independent (own snapshot/timer
-                # keys), so there's no reason the slowest thermostat should
-                # hold up the others.
-                results = await asyncio.gather(
-                    *(
-                        async_finish_boost_for_entry(hass, resolved_entry_id)
-                        for resolved_entry_id in entry_ids
-                    ),
-                    return_exceptions=True,
-                )
-                errors = [result for result in results if isinstance(result, Exception)]
-                if errors:
-                    raise HomeAssistantError(
-                        "Failed to finish boost for one or more thermostats: "
-                        + "; ".join(str(error) for error in errors)
-                    )
-
-            hass.services.async_register(
-                DOMAIN,
-                SERVICE_FINISH_BOOST,
-                _async_handle_finish_boost,
-                schema=_FINISH_BOOST_SERVICE_SCHEMA,
-            )
-
-        if not hass.services.has_service(DOMAIN, SERVICE_START_BOOST):
-            async def _async_handle_start_boost(call: ServiceCall) -> None:
-                entry_ids: set[str] = set()
-                for device_id in _normalize_to_list(call.data.get("device_id")):
-                    entry_id = _entry_id_from_device_id(hass, device_id)
-                    if entry_id is None:
-                        raise HomeAssistantError(
-                            f"Unable to resolve thermostat_boost entry from device_id: {device_id}"
-                        )
-                    entry_ids.add(entry_id)
-
-                if not entry_ids:
-                    raise HomeAssistantError("start_boost requires device_id.")
-
-                requested_temperature = call.data.get("temperature")
-                temperature_delta = call.data.get("temperature_delta")
-                if requested_temperature is not None and temperature_delta is not None:
-                    raise HomeAssistantError(
-                        "temperature and temperature_delta cannot both be provided."
-                    )
-
-                # Resolve each thermostat's target temperature up front (cheap,
-                # synchronous), then start every boost concurrently rather
-                # than one after another - a slow thermostat (e.g. a template
-                # climate with its own delays) no longer holds up the rest.
-                start_calls = []
-                for resolved_entry_id in entry_ids:
-                    resolved_temperature = requested_temperature
-                    if temperature_delta is not None:
-                        entry_data = hass.data.get(DOMAIN, {}).get(resolved_entry_id)
-                        if (
-                            not isinstance(entry_data, dict)
-                            or CONF_THERMOSTAT not in entry_data
-                        ):
-                            raise HomeAssistantError(
-                                f"No thermostat data found for {resolved_entry_id}."
-                            )
-                        resolved_temperature = _offset_boost_temperature(
-                            hass, entry_data[CONF_THERMOSTAT], float(temperature_delta)
-                        )
-                    start_calls.append(
-                        async_start_boost_for_entry(
-                            hass,
-                            resolved_entry_id,
-                            time=call.data.get("time"),
-                            temperature=resolved_temperature,
-                        )
-                    )
-                results = await asyncio.gather(*start_calls, return_exceptions=True)
-                errors = [result for result in results if isinstance(result, Exception)]
-                if errors:
-                    raise HomeAssistantError(
-                        "Failed to start boost for one or more thermostats: "
-                        + "; ".join(str(error) for error in errors)
-                    )
-
-            hass.services.async_register(
-                DOMAIN,
-                SERVICE_START_BOOST,
-                _async_handle_start_boost,
-                schema=_START_BOOST_SERVICE_SCHEMA,
-            )
-
-    if hass.services.has_service(DOMAIN, SERVICE_START_BOOST):
-        _async_update_start_boost_service_schema(hass)
+    # start_boost/finish_boost are registered once in __init__.py's
+    # async_setup, not here - that function always runs before any entry's
+    # async_setup_entry, so the services are guaranteed to already exist by
+    # this point.
+    _async_update_start_boost_service_schema(hass)
 
     @callback
     def _async_handle_thermostat_state_change(_event) -> None:
@@ -212,7 +81,7 @@ async def async_setup_entry(
     entry.async_on_unload(
         async_track_state_change_event(
             hass,
-            [data[CONF_THERMOSTAT]],
+            [data.thermostat_entity_id],
             _async_handle_thermostat_state_change,
         )
     )
@@ -221,20 +90,29 @@ async def async_setup_entry(
 class BoostFinishSensor(ThermostatBoostEntity, SensorEntity, RestoreEntity):
     """Sensor representing the boost finish date/time."""
 
-    _attr_icon = "mdi:timer-outline"
 
     def __init__(
-        self, hass: HomeAssistant, entry: ConfigEntry, data: dict
+        self, hass: HomeAssistant, entry: ConfigEntry, data: ThermostatEntryData
     ) -> None:
         super().__init__(
             hass,
             entry,
             data,
-            entity_name="Boost Finish",
+            translation_key="boost_finish",
             unique_id_suffix=UNIQUE_ID_BOOST_FINISH,
         )
+        # "Inactive" is a deliberately unrecognised string state for
+        # SensorDeviceClass.TIMESTAMP. HA's tile card applies a color
+        # override (green, red, etc.) only when the entity is in the
+        # "active" class, which it reaches via recognised active states.
+        # An unrecognised string keeps the tile in a neutral state where the
+        # color override IS applied as a static accent - critical for the
+        # Start Boost and Cancel Boost coloured buttons in the popup.
+        # Using None here (which HA renders as "unknown") broke those
+        # colours because "unknown" IS a recognised inactive state and
+        # suppresses the color override.
         self._native_value = "Inactive"
-        self._attr_extra_state_attributes = {"status": "inactive"}
+        self._attr_extra_state_attributes = {"status": "Inactive"}
         self._timer = None
         self._remove_listener: Callable[[], None] | None = None
 
@@ -248,8 +126,9 @@ class BoostFinishSensor(ThermostatBoostEntity, SensorEntity, RestoreEntity):
                 if parsed is not None:
                     self._native_value = parsed
                     restored_end = dt_util.as_utc(parsed)
-                else:
-                    self._native_value = state.state
+                # else: unparseable restored state - leave
+                # self._native_value as "Inactive"; _handle_timer_update()
+                # will overwrite it once the timer is resolved.
             if restored_end is None:
                 end_time = state.attributes.get("end_time")
                 if isinstance(end_time, str):
@@ -260,8 +139,8 @@ class BoostFinishSensor(ThermostatBoostEntity, SensorEntity, RestoreEntity):
         registry = await async_get_timer_registry(self.hass)
         self._timer = await registry.async_get_timer(
             self._entry.entry_id,
-            self._data[CONF_THERMOSTAT],
-            self._data[DATA_THERMOSTAT_NAME],
+            self._data.thermostat_entity_id,
+            self._data.thermostat_name,
         )
         await self._async_restore_missing_timer(restored_end)
         self._remove_listener = self._timer.add_listener(self._handle_timer_update)
@@ -280,7 +159,7 @@ class BoostFinishSensor(ThermostatBoostEntity, SensorEntity, RestoreEntity):
         snapshot = self._timer.snapshot()
         if snapshot.end is None:
             self._native_value = "Inactive"
-            status = "inactive"
+            status = "Inactive"
         else:
             self._native_value = snapshot.end
             status = snapshot.status
@@ -361,123 +240,6 @@ def _get_select_option(
 
 
 @callback
-def _get_thermostat_target_temperature(
-    hass: HomeAssistant, thermostat_entity_id: str
-) -> float | None:
-    state = hass.states.get(thermostat_entity_id)
-    if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
-        return None
-    value = state.attributes.get("temperature")
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-@callback
-def _get_thermostat_current_temperature(
-    hass: HomeAssistant, thermostat_entity_id: str
-) -> float | None:
-    state = hass.states.get(thermostat_entity_id)
-    if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
-        return None
-    value = state.attributes.get("current_temperature")
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-@callback
-def _thermostat_setpoint_step(hass: HomeAssistant, thermostat_entity_id: str) -> float:
-    """Return the thermostat's setpoint step, with a unit-based default."""
-    state = hass.states.get(thermostat_entity_id)
-    raw = state.attributes.get("target_temp_step") if state is not None else None
-    try:
-        step = float(raw)
-    except (TypeError, ValueError):
-        step = 0.0
-    if step > 0:
-        return step
-    is_fahrenheit = hass.config.units.temperature_unit == UnitOfTemperature.FAHRENHEIT
-    return 1.0 if is_fahrenheit else 0.5
-
-
-@callback
-def _offset_boost_temperature(
-    hass: HomeAssistant, thermostat_entity_id: str, offset: float
-) -> float:
-    """Return room temperature + offset, rounded to the thermostat's step.
-
-    Falls back to the target temperature when the thermostat doesn't report a
-    room (current) temperature. Clamping to min/max happens when the boost
-    starts.
-    """
-    base_temperature = _get_thermostat_current_temperature(hass, thermostat_entity_id)
-    base_source = "current"
-    if base_temperature is None:
-        base_temperature = _get_thermostat_target_temperature(
-            hass, thermostat_entity_id
-        )
-        base_source = "target"
-    if base_temperature is None:
-        raise HomeAssistantError(
-            "Unable to determine current or target temperature for "
-            f"{thermostat_entity_id}."
-        )
-    step = _thermostat_setpoint_step(hass, thermostat_entity_id)
-    raw = base_temperature + offset
-    rounded = round(round(raw / step) * step, 2)
-    _LOGGER.debug(
-        "Offset boost temperature for %s: %s temperature %s %+g = %s, "
-        "rounded to step %s -> %s",
-        thermostat_entity_id,
-        base_source,
-        base_temperature,
-        offset,
-        raw,
-        step,
-        rounded,
-    )
-    return rounded
-
-
-def _normalize_to_list(value) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, list):
-        return [str(item) for item in value if item]
-    return [str(value)]
-
-
-@callback
-def _get_service_setup_lock(hass: HomeAssistant) -> asyncio.Lock:
-    domain_data = hass.data.setdefault(DOMAIN, {})
-    lock = domain_data.get(_SERVICE_SETUP_LOCK_KEY)
-    if isinstance(lock, asyncio.Lock):
-        return lock
-    lock = asyncio.Lock()
-    domain_data[_SERVICE_SETUP_LOCK_KEY] = lock
-    return lock
-
-
-@callback
-def _entry_id_from_device_id(hass: HomeAssistant, device_id: str) -> str | None:
-    domain_data = hass.data.get(DOMAIN, {})
-    entity_reg = er.async_get(hass)
-    for entry_id, entry_data in domain_data.items():
-        if not isinstance(entry_data, dict) or CONF_THERMOSTAT not in entry_data:
-            continue
-        finish_entity_id = _get_entity_id(hass, entry_id, UNIQUE_ID_BOOST_FINISH)
-        if not finish_entity_id:
-            continue
-        reg_entry = entity_reg.async_get(finish_entity_id)
-        if reg_entry is not None and reg_entry.device_id == device_id:
-            return entry_id
-    return None
-
-
-@callback
 def _service_temperature_selector_config(
     hass: HomeAssistant,
 ) -> tuple[float, float, UnitOfTemperature]:
@@ -492,9 +254,9 @@ def _service_temperature_selector_config(
     )
 
     thermostat_entity_ids = [
-        value[CONF_THERMOSTAT]
-        for value in hass.data.get(DOMAIN, {}).values()
-        if isinstance(value, dict) and CONF_THERMOSTAT in value
+        config_entry.runtime_data.thermostat_entity_id
+        for config_entry in hass.config_entries.async_entries(DOMAIN)
+        if config_entry.runtime_data is not None
     ]
     if not thermostat_entity_ids:
         return default_min, default_max, unit
@@ -613,7 +375,7 @@ async def async_start_boost_for_entry(
         temperature,
     )
 
-    data = hass.data.get(DOMAIN, {}).get(entry_id)
+    data = get_thermostat_entry_data(hass, entry_id)
     if not data:
         _LOGGER.debug("Start boost aborted for %s: config entry not found", entry_id)
         raise HomeAssistantError(f"No thermostat_boost entry found for {entry_id}")
@@ -657,8 +419,8 @@ async def async_start_boost_for_entry(
     registry = await async_get_timer_registry(hass)
     timer = await registry.async_get_timer(
         entry_id,
-        data[CONF_THERMOSTAT],
-        data[DATA_THERMOSTAT_NAME],
+        data.thermostat_entity_id,
+        data.thermostat_name,
     )
     boost_was_active = _is_switch_on(hass, entry_id, UNIQUE_ID_BOOST_ACTIVE)
     schedule_override_active = _is_switch_on(
@@ -672,13 +434,13 @@ async def async_start_boost_for_entry(
     )
     if not boost_was_active:
         scheduler_switches = get_scheduler_switches_for_thermostat(
-            hass, data[CONF_THERMOSTAT]
+            hass, data.thermostat_entity_id
         )
         no_schedules_defined = not scheduler_switches
         stored_temperature = await async_store_target_temperature_snapshot(
             hass,
             entry_id,
-            data[CONF_THERMOSTAT],
+            data.thermostat_entity_id,
         )
         _LOGGER.debug(
             "Start boost schedule check for %s: "
@@ -692,7 +454,9 @@ async def async_start_boost_for_entry(
 
 
     target_temp = float(requested_temperature)
-    min_temp, max_temp = _dynamic_boost_temperature_bounds(hass, data[CONF_THERMOSTAT])
+    min_temp, max_temp = _dynamic_boost_temperature_bounds(
+        hass, data.thermostat_entity_id
+    )
     bounded_target_temp = max(min_temp, min(max_temp, target_temp))
     if bounded_target_temp != target_temp:
         _LOGGER.debug(
@@ -706,16 +470,16 @@ async def async_start_boost_for_entry(
         )
     target_temp = bounded_target_temp
 
-    if bool(data.get(CONF_TRACK_ON_DEVICE_CHANGES, False)):
+    if data.track_on_device_changes:
         _LOGGER.debug(
             "Registering external temperature monitor for %s (%s)",
             entry_id,
-            data[CONF_THERMOSTAT],
+            data.thermostat_entity_id,
         )
         await async_register_external_temperature_monitor(
             hass,
             entry_id,
-            data[CONF_THERMOSTAT],
+            data.thermostat_entity_id,
             target_temp,
         )
 
@@ -725,7 +489,7 @@ async def async_start_boost_for_entry(
         "climate",
         "set_temperature",
         {
-            "entity_id": data[CONF_THERMOSTAT],
+            "entity_id": data.thermostat_entity_id,
             "temperature": target_temp,
         },
         blocking=True,
@@ -735,7 +499,7 @@ async def async_start_boost_for_entry(
         "Start boost step complete for %s: target temperature applied "
         "(thermostat=%s, target=%s)",
         entry_id,
-        data[CONF_THERMOSTAT],
+        data.thermostat_entity_id,
         target_temp,
     )
 
@@ -754,7 +518,7 @@ async def async_start_boost_for_entry(
 
     if not boost_was_active and not schedule_override_active:
         scheduler_switches = await async_create_scheduler_scene(
-            hass, entry_id, data[CONF_THERMOSTAT]
+            hass, entry_id, data.thermostat_entity_id
         )
         if scheduler_switches:
             await hass.services.async_call(

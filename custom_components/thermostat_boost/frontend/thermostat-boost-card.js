@@ -1,6 +1,6 @@
 /* Thermostat Boost Lovelace Card */
 (() => {
-  const VERSION = "1.6.0";
+  const VERSION = "1.7.0";
   const DOMAIN = "thermostat_boost";
   const CARD_TYPE = "thermostat-boost-card";
   const ALL_CARD_TYPE = "thermostat-boost-all-card";
@@ -709,6 +709,7 @@
       popupCards.push({
         type: "thermostat",
         entity: resolved.thermostatEntityId,
+        name: resolved.label || "Thermostat",
         show_current_as_primary: true,
         features: [
           {
@@ -815,6 +816,13 @@
           hide_state: true,
           vertical: false,
           icon: "mdi:rocket-launch",
+          // Uses the boost finish sensor as the tile entity. When no boost is
+          // running its state is "inactive" (a custom unrecognised string), which
+          // keeps the tile in a neutral state where the color override (green /
+          // disabled) applies as a static accent. SensorDeviceClass.TIMESTAMP is
+          // preserved on the entity; native_value is "inactive" rather than None
+          // so the tile doesn't see HA's recognised "unknown" inactive state,
+          // which would suppress the color override.
           entity: resolved.boostFinishEntityId,
           hold_action: { action: "none" },
           double_tap_action: { action: "none" },
@@ -1605,18 +1613,28 @@
     // hass.states - no extra calls) and flag a refresh so the picker and
     // Start/Cancel stay in sync without needing a full page reload.
     _checkDeviceListStale(hass) {
+      // Only detects REMOVAL (a device the card already knows about has
+      // lost its boost-active entity) - this can never produce a false
+      // positive, since it only compares entities the card has already
+      // resolved. An earlier version also tried to detect ADDITIONS by
+      // counting every entity in hass.states whose id ends in
+      // BOOST_ACTIVE_SUFFIX and comparing that count to this._devices.length.
+      // That count is unreliable: it includes ANY matching entity id
+      // system-wide, including an entity from a completely different
+      // integration that happens to end in the same suffix (e.g.
+      // sensor.indra_smart_pro_boost_active). When that happens the counts
+      // permanently disagree by a fixed amount that can never resolve
+      // itself, so _needsDeviceRefresh was being set back to true on every
+      // single hass update forever - causing the full stack (and every
+      // tile in it) to be torn down and rebuilt repeatedly, which is what
+      // caused the Start/Cancel button flicker. New thermostats are still
+      // picked up via the normal _ensureResolved() path when the card's
+      // config changes or is reloaded.
       if (!hass?.states || this._needsDeviceRefresh) return;
       const removed = this._devices.some(
         (device) => !(device.boostActiveEntityId in hass.states)
       );
       if (removed) {
-        this._needsDeviceRefresh = true;
-        return;
-      }
-      const activeCount = Object.keys(hass.states).filter((entityId) =>
-        entityId.endsWith(BOOST_ACTIVE_SUFFIX)
-      ).length;
-      if (activeCount !== this._devices.length) {
         this._needsDeviceRefresh = true;
       }
     }
@@ -2147,27 +2165,38 @@
     }
 
     _queueStartButtonStateRefresh() {
+      // Debounce: cancel any pending timer and restart it. The apply only
+      // fires after a 50ms quiet period with no new hass updates. With
+      // many thermostats, HA sends bursts of state updates in quick
+      // succession; debouncing means one apply fires at the end of the
+      // burst instead of one per entity update, eliminating the flicker
+      // on the Start and Cancel buttons. The _clearStartButtonRefreshTimers
+      // list is kept for compatibility but stays empty with this approach.
+      this._clearStartButtonRefreshTimers();
       if (this._startButtonRefreshTimer) {
         clearTimeout(this._startButtonRefreshTimer);
       }
-      this._clearStartButtonRefreshTimers();
       this._startButtonRefreshTimer = setTimeout(() => {
         this._startButtonRefreshTimer = null;
         this._applyStartButtonDisabledState();
-      }, 0);
-      [200].forEach((delay) => {
-        const timer = setTimeout(() => {
-          this._startButtonRefreshTimers = this._startButtonRefreshTimers.filter(
-            (entry) => entry !== timer
-          );
-          this._applyStartButtonDisabledState();
-        }, delay);
-        this._startButtonRefreshTimers.push(timer);
-      });
+      }, 50);
     }
 
 
     _setTileDisabledVisual(tile, disabled, tooltip) {
+      // Skip all DOM mutations if neither the disabled state nor the tile
+      // reference has changed since the last call. Without this guard,
+      // every hass update from every thermostat (even ones that don't
+      // affect button state) triggers opacity/cursor writes on the tile,
+      // causing visible flicker. We use a WeakMap keyed on the tile element
+      // so each tile tracks its own last state independently.
+      if (!ThermostatBoostAllCard._tileDisabledCache) {
+        ThermostatBoostAllCard._tileDisabledCache = new WeakMap();
+      }
+      const cache = ThermostatBoostAllCard._tileDisabledCache;
+      if (cache.get(tile) === disabled) return;
+      cache.set(tile, disabled);
+
       const tileVisual = this._findTileVisualTarget(tile);
       const card = tile.shadowRoot?.querySelector?.("ha-card");
       const targets = [tile, tileVisual, card].filter(Boolean);
@@ -2469,7 +2498,8 @@
           try {
             const result = await hass.callWS({
               type: PICKER_WS_GET,
-              user_id: hass?.user?.id,
+              // user_id is derived server-side from the authenticated
+              // connection, never trusted from the client.
               scope_id: this._selectionScopeId,
             });
             stored = result?.selection ?? null;
@@ -2537,7 +2567,8 @@
       try {
         await hass.callWS({
           type: PICKER_WS_SET,
-          user_id: hass?.user?.id,
+          // user_id is derived server-side from the authenticated
+          // connection, never trusted from the client.
           scope_id: this._selectionScopeId,
           selection: this._selection,
         });
@@ -2554,7 +2585,8 @@
       try {
         const result = await hass.callWS({
           type: PICKER_WS_GET,
-          user_id: hass?.user?.id,
+          // user_id is derived server-side from the authenticated
+          // connection, never trusted from the client.
           scope_id: this._selectionScopeId,
         });
         stored = result?.selection ?? null;

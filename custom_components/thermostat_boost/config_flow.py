@@ -65,7 +65,7 @@ def _available_thermostats(
 class ThermostatBoostConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Thermostat Boost."""
 
-    VERSION = 1
+    VERSION = 2
 
     @callback
     def _configured_thermostats(self) -> set[str]:
@@ -121,6 +121,11 @@ class ThermostatBoostConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data={
                 CONF_ENTRY_TYPE: ENTRY_TYPE_THERMOSTAT,
                 CONF_THERMOSTAT: thermostat,
+            },
+            # call_for_heat_enabled and track_on_device_changes live in
+            # options (not data) so they can be changed via a reconfigure
+            # flow without the user having to remove and re-add the entry.
+            options={
                 CONF_CALL_FOR_HEAT_ENABLED: bool(
                     user_input.get(CONF_CALL_FOR_HEAT_ENABLED, False)
                 ),
@@ -128,6 +133,43 @@ class ThermostatBoostConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     user_input.get(CONF_TRACK_ON_DEVICE_CHANGES, False)
                 ),
             },
+        )
+
+    async def async_step_reconfigure(self, user_input: dict | None = None):
+        """Allow the user to change the two toggle settings for an existing entry."""
+        if user_input is not None:
+            return self.async_update_reload_and_abort(
+                self._get_reconfigure_entry(),
+                options={
+                    CONF_CALL_FOR_HEAT_ENABLED: bool(
+                        user_input.get(CONF_CALL_FOR_HEAT_ENABLED, False)
+                    ),
+                    CONF_TRACK_ON_DEVICE_CHANGES: bool(
+                        user_input.get(CONF_TRACK_ON_DEVICE_CHANGES, False)
+                    ),
+                },
+            )
+
+        entry = self._get_reconfigure_entry()
+        # Prefer options (new location); fall back to data for entries that
+        # haven't been migrated yet (async_migrate_entry will catch them on
+        # the next restart, but reconfigure may run before that).
+        current_cfh = entry.options.get(
+            CONF_CALL_FOR_HEAT_ENABLED,
+            entry.data.get(CONF_CALL_FOR_HEAT_ENABLED, False),
+        )
+        current_tod = entry.options.get(
+            CONF_TRACK_ON_DEVICE_CHANGES,
+            entry.data.get(CONF_TRACK_ON_DEVICE_CHANGES, False),
+        )
+        data_schema = vol.Schema(
+            {
+                vol.Optional(CONF_CALL_FOR_HEAT_ENABLED, default=current_cfh): bool,
+                vol.Optional(CONF_TRACK_ON_DEVICE_CHANGES, default=current_tod): bool,
+            }
+        )
+        return self.async_show_form(
+            step_id="reconfigure", data_schema=data_schema
         )
 
     async def async_step_aggregate_auto(self, user_input: dict | None = None):

@@ -13,9 +13,8 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 
 from .binary_sensor import async_set_boost_active_state
+from .entity_base import get_thermostat_entry_data
 from .const import (
-    CONF_THERMOSTAT,
-    DATA_THERMOSTAT_NAME,
     DOMAIN,
     DURATION_OPTION_NONE,
     UNIQUE_ID_BOOST_ACTIVE,
@@ -838,7 +837,7 @@ async def async_finish_boost_for_entry(
             entry_id,
             expired_while_offline,
         )
-        data = hass.data.get(DOMAIN, {}).get(entry_id)
+        data = get_thermostat_entry_data(hass, entry_id)
         if not data:
             _LOGGER.debug("Finish boost skipped for %s: entry not found", entry_id)
             return
@@ -848,8 +847,8 @@ async def async_finish_boost_for_entry(
         registry = await async_get_timer_registry(hass)
         timer = await registry.async_get_timer(
             entry_id,
-            data[CONF_THERMOSTAT],
-            data[DATA_THERMOSTAT_NAME],
+            data.thermostat_entity_id,
+            data.thermostat_name,
         )
         await timer.async_cancel()
         _LOGGER.debug("Finish boost step complete for %s: timer cancelled", entry_id)
@@ -878,7 +877,7 @@ async def async_finish_boost_for_entry(
             entry_id,
         )
 
-        thermostat_entity_id = data[CONF_THERMOSTAT]
+        thermostat_entity_id = data.thermostat_entity_id
         schedule_override_active = _is_switch_on(
             hass, entry_id, UNIQUE_ID_SCHEDULE_OVERRIDE
         )
@@ -905,7 +904,7 @@ async def async_finish_boost_for_entry(
             restored = await async_restore_target_temperature_snapshot(
                 hass,
                 entry_id,
-                data[CONF_THERMOSTAT],
+                data.thermostat_entity_id,
             )
             if not restored:
                 _LOGGER.debug(
@@ -932,7 +931,7 @@ async def async_finish_boost_for_entry(
             await async_restore_target_temperature_snapshot(
                 hass,
                 entry_id,
-                data[CONF_THERMOSTAT],
+                data.thermostat_entity_id,
             )
         )
         _LOGGER.debug(

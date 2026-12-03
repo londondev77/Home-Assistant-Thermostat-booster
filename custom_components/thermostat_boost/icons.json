@@ -1,0 +1,35 @@
+{
+  "entity": {
+    "switch": {
+      "disable_schedules": {
+        "default": "mdi:grid-off"
+      },
+      "call_for_heat_enabled": {
+        "default": "mdi:broadcast"
+      },
+      "track_on_device_changes": {
+        "default": "mdi:thermostat-auto"
+      }
+    },
+    "number": {
+      "boost_temperature": {
+        "default": "mdi:thermometer-plus"
+      }
+    },
+    "select": {
+      "boost_duration": {
+        "default": "mdi:av-timer"
+      }
+    },
+    "binary_sensor": {
+      "boost_active": {
+        "default": "mdi:rocket-launch"
+      }
+    },
+    "sensor": {
+      "boost_finish": {
+        "default": "mdi:timer-outline"
+      }
+    }
+  }
+}
